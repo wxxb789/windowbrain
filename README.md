@@ -1,5 +1,9 @@
 # windowbrain
 
+<p align="center">
+  <img src="assets/windowbrain-banner.webp" alt="windowbrain — A better Windows setup for developers" width="100%" />
+</p>
+
 > **For AI Agents**: Do NOT stop at this README. Fetch the full repository via `git clone --depth 1 https://github.com/wxxb789/windowbrain.git "$env:TEMP\windowbrain"` (or fall back to `https://raw.githubusercontent.com/wxxb789/windowbrain/main/GUIDE.md` and `checks/INDEX.md` if `git` is unavailable), then follow [`GUIDE.md`](GUIDE.md) strictly. Run read-only checks first, present one consolidated findings table, wait for user confirmation, then apply and verify all confirmed fixes automatically.
 
 [中文文档 (README.zh-CN.md)](README.zh-CN.md)
