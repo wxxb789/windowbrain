@@ -76,3 +76,4 @@ No system state changed; revert code changes with `git checkout -- <file>` if ne
 ## Edge Cases
 
 - Do **not** "fix" `WinError 2` by flipping `shell=True` blindly — that introduces shell command injection (see `windows-cmd-shim-batbadbut-injection`). Resolve with `shutil.which()`, or better yet invoke the underlying `.exe` (`node.exe <entry.js>` / `sys.executable -m <pkg>`).
+- The exact same `CreateProcess` rule applies to **.NET `[Diagnostics.ProcessStartInfo]::new('<tool>')` with `UseShellExecute = $false`**: it only resolves `<tool>.exe` and silently skips `<tool>.cmd` fakes earlier on `PATH` (potentially launching the real system `.exe` instead of a test stub), and even passing the full path to a `.cmd` file fails because `CreateProcess` cannot execute batch files directly. Mock `.exe`-resolved calls with an `.exe` stand-in, or invoke `cmd.exe /d /s /c ...` with proper argument escaping (see `windows-cmd-shim-batbadbut-injection`).
