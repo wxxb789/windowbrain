@@ -65,26 +65,48 @@ Ensure every background daemon spawned on Windows does **not** inherit the paren
 
 ## Verify
 
+1. **Re-run the repository audit** to confirm all flagged handle-inheriting spawn sites were remediated:
+
 ```powershell
-# Smoke test: spawn a short-lived wrapper that launches a 5s detached sleeper and exits immediately.
-# Capturing stdout must return in <2s (not 5s).
-$py = Get-Command python -ErrorAction SilentlyContinue
-if (-not $py) {
-    [PSCustomObject]@{ Status = 'SKIP'; Reason = 'python not on PATH' }
-    return
-}
-$sw = [Diagnostics.Stopwatch]::StartNew()
-$code = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(5)'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, creationflags=subprocess.CREATE_NO_WINDOW); print('spawned')"
-$out = & $py.Source -c $code 2>&1 | Out-String
-$sw.Stop()
+$repoRoot = (& git rev-parse --show-toplevel 2>$null)
+$codeFiles = if ($LASTEXITCODE -eq 0 -and $repoRoot) {
+    @(& git -C $repoRoot ls-files '*.py' '*.cs' '*.fs' '*.rs' '*.ts' '*.js' |
+        ForEach-Object { Join-Path $repoRoot $_ } | Where-Object { Test-Path $_ })
+} else { @() }
+$pyInherit = @($codeFiles | Where-Object { $_ -match '\.py$' } |
+    Select-String -Pattern 'subprocess\.Popen\(' |
+    Where-Object { $_.Line -match 'close_fds\s*=\s*False' })
+$win32Inherit = @($codeFiles | Select-String -Pattern 'CreateProcessW?\(' |
+    Where-Object { $_.Line -match 'bInheritHandles\s*[:=]\s*(true|TRUE|1)' })
 [PSCustomObject]@{
-    ElapsedMs = [int]$sw.ElapsedMilliseconds
-    Output    = $out.Trim()
-    Pass      = ($sw.ElapsedMilliseconds -lt 2500 -and $out.Trim() -eq 'spawned')
+    RemainingPythonCloseFdsFalse = $pyInherit.Count
+    RemainingWin32InheritTrue    = $win32Inherit.Count
 }
 ```
 
-- **PASS**: `Pass -eq $true` (parent pipe capture closes immediately without waiting for the background child).
+2. **Exercise the repaired daemon-spawning CLI under redirected pipes** with a bounded timeout (replace `<CLI_COMMAND>` with the repository's actual command that spawns the background daemon; stdout capture must hit EOF as soon as the CLI exits, without waiting for the daemon):
+
+```powershell
+$psi = [Diagnostics.ProcessStartInfo]::new('<CLI_EXECUTABLE>', '<CLI_ARGS>')
+$psi.UseShellExecute = $false
+$psi.RedirectStandardOutput = $true
+$psi.RedirectStandardError = $true
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$p = [Diagnostics.Process]::Start($psi)
+$outTask = $p.StandardOutput.ReadToEndAsync()
+$errTask = $p.StandardError.ReadToEndAsync()
+$exited = $p.WaitForExit(10000)
+$eofClosed = $outTask.Wait(5000) -and $errTask.Wait(5000)
+$sw.Stop()
+[PSCustomObject]@{
+    CliExited     = $exited
+    PipesClosed   = $eofClosed
+    ElapsedMs     = [int]$sw.ElapsedMilliseconds
+    ExitCode      = if ($exited) { $p.ExitCode } else { $null }
+}
+```
+
+- **PASS**: `RemainingPythonCloseFdsFalse -eq 0`, `RemainingWin32InheritTrue -eq 0`, AND the repaired CLI reports `CliExited -eq $true` and `PipesClosed -eq $true` (pipes reach EOF promptly while the spawned daemon stays running).
 
 ## Rollback
 
