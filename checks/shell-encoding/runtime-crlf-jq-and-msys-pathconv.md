@@ -11,6 +11,8 @@ symptoms:
   - "Git for Windows `grep` silently strips trailing CR, hiding CRLF bugs until another tool consumes the string"
   - "Git Bash / MSYS2 silently rewrites Windows command flags like `/c`, `/grant`, or `/TN` into `C:/Program Files/Git/...` when agents run `cmd /c`, `icacls`, `schtasks`, or `reg` from Bash"
   - "Setting `MSYS_NO_PATHCONV=1` globally breaks shell scripts that rely on POSIX-to-Windows path translation"
+  - "Git external clean/smudge filters or hooks fail with `No such file or directory` (`C:Users...`) when unescaped Windows backslash paths are interpolated into `sh -c`"
+  - "Scripts calling `pwd -W` to get a Windows path fail with `pwd: -W: invalid option` under non-MSYS2 Bash builds (e.g., embedded Bash 5.3)"
 ---
 
 # Runtime CRLF from Native CLIs (`jq -b`) & MSYS2 Argument Conversion
@@ -115,3 +117,5 @@ If an existing local workflow explicitly depended on `MSYS_NO_PATHCONV=1`, resto
 - Do **not** blindly set `git config --global core.safecrlf true` as a cure for runtime `jq.exe` CRLF: `core.safecrlf` only checks Git round-trip conversion and can cause `git add` to abort in repositories with CRLF `.gitattributes` rules.
 - In PowerShell 7.4+ scripts, enable `$PSNativeCommandUseErrorActionPreference = $true` so non-zero exit codes from native CLIs fail fast instead of requiring manual `$LASTEXITCODE` checks after every command.
 - **`.gitattributes` vs `.editorconfig` / `dotnet format` CRLF mismatch**: On a local CRLF working tree, `dotnet format --verify-no-changes` exercises different bytes than CI's LF checkout (`* text=auto eol=lf`), producing false passes locally and `WHITESPACE` failures in CI. Keep `.editorconfig` aligned to LF (except `.bat`/`.cmd` which require `crlf`, and Windows PowerShell 5.1 scripts with non-ASCII chars which require `utf-8-bom`) and test `dotnet format` against LF bytes.
+- **Git external filters / hooks with Windows paths**: Git invokes external filters and hooks via `sh -c`, which treats `\` as an escape character and strips backslashes from raw `$TEMP` paths (`C:\Users\...` -> `C:Users...`). Always normalize paths to forward slashes (`/`) and quote them before passing into Git config filters or hooks.
+- **Non-MSYS2 Bash has no `pwd -W`**: `pwd -W` is an MSYS2/Git-Bash-only extension and fails (`pwd: -W: invalid option`) on standard/embedded Bash builds. Use `cygpath -w` when available, or fall back to `python -c "import os; print(os.getcwd())"` / PowerShell.
