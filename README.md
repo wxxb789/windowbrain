@@ -44,6 +44,8 @@ read https://github.com/wxxb789/windowbrain and diagnose this error on my Window
 | WSL2 Interop | `checks/wsl-interop/` | `wsl.exe` quoting traps, `/mnt/c` I/O latency, proxy/localhost forwarding |
 | Toolchain & MCP | `checks/toolchain-mcp/` | `npx`/`uvx` shims, cross-shell `PATH` drift, UAC boundaries, corporate CA/SSL |
 
+45 checks across 6 categories today. The machine-readable registry lives in [`checks/INDEX.md`](checks/INDEX.md).
+
 ## Repository Structure
 
 ```text
@@ -52,6 +54,8 @@ windowbrain/
 ├── README.zh-CN.md           # Human + AI entrypoint (ZH)
 ├── GUIDE.md                  # Master execution protocol (AI-agent-facing)
 ├── AGENTS.md                 # Repo authoring & sanitization rules (AI-agent-facing)
+├── scripts/                  # Repo-dev validator + tests (stdlib-only, not consumer runtime)
+├── .github/workflows/ci.yml  # CI: validator + unit tests
 ├── templates/
 │   └── CHECK_TEMPLATE.md     # Standard schema for adding a check
 └── checks/
@@ -71,6 +75,7 @@ All files other than `README*.md` are written in `en-US` and optimized directly 
 1. Copy [`templates/CHECK_TEMPLATE.md`](templates/CHECK_TEMPLATE.md) into `checks/<category>/<slug>.md`.
 2. Keep commands generic and portable (no hardcoded usernames, drive letters, or private paths).
 3. Register the new check in [`checks/INDEX.md`](checks/INDEX.md).
+4. If the total changed, update the check-count line in this README and [`README.zh-CN.md`](README.zh-CN.md); CI enforces it.
 
 ## License
 

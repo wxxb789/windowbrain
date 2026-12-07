@@ -44,6 +44,8 @@ read https://github.com/wxxb789/windowbrain and diagnose this error on my Window
 | WSL2 互操作 | `checks/wsl-interop/` | `wsl.exe` 嵌套引用陷阱、`/mnt/c` I/O 延迟、代理/localhost 转发 |
 | 工具链与 MCP | `checks/toolchain-mcp/` | `npx`/`uvx` shim 冲突、跨 Shell `PATH` 漂移、UAC 边界、企业代理/CA 证书 |
 
+当前共 45 个检查，覆盖 6 个分类。完整索引见 [`checks/INDEX.md`](checks/INDEX.md)。
+
 ## 仓库结构
 
 ```text
@@ -52,6 +54,8 @@ windowbrain/
 ├── README.zh-CN.md           # 中文入口（人类 + AI Agent）
 ├── GUIDE.md                  # 主执行协议（纯面向 AI Agent，en-US）
 ├── AGENTS.md                 # 仓库维护与脱敏规范（纯面向 AI Agent，en-US）
+├── scripts/                  # 仓库开发用校验脚本与测试（仅标准库，非消费者运行时）
+├── .github/workflows/ci.yml  # CI：校验脚本 + 单元测试
 ├── templates/
 │   └── CHECK_TEMPLATE.md     # 新增 Check 的标准模板
 └── checks/
@@ -71,6 +75,7 @@ windowbrain/
 1. 参考 [`templates/CHECK_TEMPLATE.md`](templates/CHECK_TEMPLATE.md) 在 `checks/<category>/<slug>.md` 新增条目。
 2. 所有命令必须通用可移植，禁止包含个人用户名、特定盘符或内网路径。
 3. 同步在 [`checks/INDEX.md`](checks/INDEX.md) 注册该条目。
+4. 若检查总数变化，请同步更新本文件与 [`README.md`](README.md) 的数量声明（CI 会校验）。
 
 ## 许可证
 
