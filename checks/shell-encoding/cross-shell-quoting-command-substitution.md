@@ -94,9 +94,10 @@ $messagePath = Join-Path $tempRoot 'message.txt'
 $previousWslEnv = $env:WSLENV
 try {
     [IO.File]::WriteAllText($bodyPath, $body, [Text.UTF8Encoding]::new($false))
-    gh pr create --title 'fix: quoting' --body-file $bodyPath
     [IO.File]::WriteAllText($messagePath, "subject line`n`nbody line", [Text.UTF8Encoding]::new($false))
-    git commit -F $messagePath
+    # Run these where the text actually belongs; the files above are the payload channel:
+    #   gh pr create --title 'fix: quoting' --body-file $bodyPath
+    #   git commit -F $messagePath
 
     $env:WB_PAYLOAD = $payload
     $env:WSLENV = (@($previousWslEnv, 'WB_PAYLOAD') | Where-Object { $_ }) -join ':'
