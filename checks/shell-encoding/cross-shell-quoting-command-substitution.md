@@ -80,7 +80,7 @@ Any prompt-, LLM-, or file-derived text containing `$(`, a backtick, or an apost
 
 1. **Stop embedding data in command lines; pass it through a file or stdin.**
    - PowerShell to native CLI text flags: `gh pr create --body-file <path>`, `git commit -F <path>`, `az rest --body @<path>`.
-   - PowerShell to Bash: a single-quoted here-string piped to `bash -s`, with payload text in the script body or an environment variable; never `bash -c "..."`, and never as an argv word, because the receiving Bash re-parses a PowerShell-quoted argument and expands `$(...)` and backticks inside it.
+   - PowerShell to Bash: write the script to a UTF-8 LF-only file and run `bash <file>`, with payload text in the script body or an environment variable; never `bash -c "..."`, and never as an argv word, because the receiving Bash re-parses a PowerShell-quoted argument and expands `$(...)` and backticks inside it. Piping a PowerShell string into `bash -s` appends a `\r\n` terminator, which becomes a stray `\r` on the script's last line.
    - Bash to PowerShell: `pwsh -NoProfile -File script.ps1 <args>`; never `pwsh -Command "..."`.
    - PowerShell to `cmd.exe`: avoid it; invoke the real `.exe` from PowerShell with an argv array.
 
@@ -90,9 +90,12 @@ gh pr create --title 'fix: quoting' --body-file $bodyPath
 git commit -F $messagePath
 
 $env:WB_PAYLOAD = $payload
-@'
+$body = @'
 printf '%s\n' "$WB_PAYLOAD"
-'@ | bash -s
+'@
+[IO.File]::WriteAllText($scriptPath, ($body -replace "`r`n", "`n"), [Text.UTF8Encoding]::new($false))
+bash $scriptPath
+Remove-Item -LiteralPath $scriptPath
 Remove-Item Env:WB_PAYLOAD
 ```
 
@@ -141,7 +144,8 @@ $bash = Get-Command bash -All -ErrorAction SilentlyContinue |
 $payload = 'apostrophe: it''s; non-ascii: 中文 — ok; substitution: $(Get-Date) and `tick`'
 $stdinRoundTrip = $null
 if ($bash) {
-    $script = "printf '%s' '" + ($payload -replace "'", "'\''") + "'"
+    # Trailing comment absorbs the \r\n that PowerShell appends to piped strings.
+    $script = "printf '%s' '" + ($payload -replace "'", "'\''") + "'`n#"
     $previousOutputEncoding = $OutputEncoding
     $previousConsoleEncoding = [Console]::OutputEncoding
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -174,9 +178,11 @@ No persistent system state is modified. Revert script edits with `git checkout -
 - The PowerShell backtick-before-dollar trick (`` "`$(cmd)" ``) forces a literal `$(cmd)`, but it is fragile once quotes are nested; use a single-quoted string or a here-string instead.
 - The stop-parsing token `--%` passes the remainder literally but disables variable expansion and behaves differently in `powershell.exe` and `pwsh`.
 - `$OutputEncoding` sets the bytes PowerShell writes into a native process's stdin (ASCII in Windows PowerShell 5.1, UTF-8 in `pwsh` 7); `[Console]::OutputEncoding` sets how native stdout is decoded. A round trip that fixes only one of them still shows `?` or mojibake on legacy code pages.
+- A PowerShell string piped into a native process's stdin gains a trailing `\r\n` terminator on Windows (both `powershell.exe` and `pwsh`), so `printf '%s' x | bash -s` reaches Bash as `x\r\n`. Git Bash/MSYS2 tolerates the carriage return, but WSL and Linux Bash keep it on the last word, so script tails such as `fi`, `done`, or an argument silently carry a `\r`; write an LF-only script file and run `bash <file>`, or end the piped script with a comment.
 - A PowerShell-quoted argument word is re-parsed by the receiving Bash, which expands `$(...)` and backticks inside it: `bash -s -- $payload` executes that payload instead of forwarding it. Send data through stdin, an environment variable, or a file.
+- `git commit -F -` discards the appended `\r` only because the default `--cleanup=strip`/`whitespace` trims trailing whitespace per line; `--cleanup=verbatim` keeps the carriage return in the message.
 - `powershell.exe -File` reads a BOM-less UTF-8 script as ANSI on a legacy code page; save snippets that contain non-ASCII literals as UTF-8 with BOM, or run them through `pwsh`.
-- `wsl.exe` adds another parse layer and path conversion; use `wsl -- bash -s --` with stdin (see `wsl-nested-quoting-and-mnt-io`).
+- `wsl.exe` adds another parse layer and path conversion, and forwards only the environment variables named in `WSLENV` (`WSLENV=WB_PAYLOAD`), so `bash -s` with an LF-only script or a script file is the safer channel (see `wsl-nested-quoting-and-mnt-io`).
 - MSYS2 rewrites `/`-leading arguments before native Windows tools see them (see `runtime-crlf-jq-and-msys-pathconv`).
 - Bash `!` history expansion applies only to interactive shells; `set +H` disables it in scripts.
 - `pwsh` to `.cmd` wrappers truncates at newlines and splits `&`; use `--*-file` (see `pwsh-cmd-wrapper-arg-mangling`).
