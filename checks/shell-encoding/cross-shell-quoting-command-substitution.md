@@ -80,7 +80,7 @@ Any prompt-, LLM-, or file-derived text containing `$(`, a backtick, or an apost
 
 1. **Stop embedding data in command lines; pass it through a file or stdin.**
    - PowerShell to native CLI text flags: `gh pr create --body-file <path>`, `git commit -F <path>`, `az rest --body @<path>`.
-   - PowerShell to Bash: a single-quoted here-string piped to `bash -s -- <args>`; never `bash -c "..."`.
+   - PowerShell to Bash: a single-quoted here-string piped to `bash -s`, with payload text in the script body or an environment variable; never `bash -c "..."`, and never as an argv word, because the receiving Bash re-parses a PowerShell-quoted argument and expands `$(...)` and backticks inside it.
    - Bash to PowerShell: `pwsh -NoProfile -File script.ps1 <args>`; never `pwsh -Command "..."`.
    - PowerShell to `cmd.exe`: avoid it; invoke the real `.exe` from PowerShell with an argv array.
 
@@ -89,9 +89,11 @@ Any prompt-, LLM-, or file-derived text containing `$(`, a backtick, or an apost
 gh pr create --title 'fix: quoting' --body-file $bodyPath
 git commit -F $messagePath
 
+$env:WB_PAYLOAD = $payload
 @'
-printf '%s\n' "$1"
-'@ | bash -s -- $payload
+printf '%s\n' "$WB_PAYLOAD"
+'@ | bash -s
+Remove-Item Env:WB_PAYLOAD
 ```
 
 2. **Escape apostrophes per shell** when a single-quoted literal is unavoidable:
@@ -100,14 +102,20 @@ printf '%s\n' "$1"
    - Bash double quotes: `"it's"` keeps the apostrophe, but `$`, backtick, `\`, and interactive `!` still expand.
    - cmd.exe: there is no apostrophe escape; use `"` or leave cmd.
 
-3. **Use stdin for `git commit` messages** so newlines and apostrophes never pass through a shell parser:
+3. **Use stdin for `git commit` messages** so newlines and apostrophes never pass through a shell parser. Windows PowerShell 5.1 encodes piped native input with `$OutputEncoding`, which defaults to ASCII (code page 20127) and rewrites every non-ASCII character to `?`; set UTF-8 and restore the previous value in `finally` (`pwsh` 7 already defaults to UTF-8):
 
 ```powershell
-@'
-subject line with 'apostrophes'
+$previousOutputEncoding = $OutputEncoding
+$OutputEncoding = [Text.UTF8Encoding]::new($false)
+try {
+    @'
+subject line with 'apostrophes' and 中文
 
 body with $(literal) and `backticks`
 '@ | git commit -F -
+} finally {
+    $OutputEncoding = $previousOutputEncoding
+}
 ```
 
 ## Verify
@@ -130,23 +138,31 @@ $hits = if ($files.Count -gt 0) { @($files | ForEach-Object { Select-String -Lit
 $bash = Get-Command bash -All -ErrorAction SilentlyContinue |
     Where-Object { $_.Source -notmatch '(?i)\\(?:Windows\\System32|WindowsApps)\\bash\.exe$' } |
     Select-Object -First 1
-$payload = 'apostrophe: it''s; substitution: $(Get-Date) and `tick`'
-$roundTrip = $null
+$payload = 'apostrophe: it''s; non-ascii: 中文 — ok; substitution: $(Get-Date) and `tick`'
+$stdinRoundTrip = $null
 if ($bash) {
-    $out = @'
-printf '%s' "$1"
-'@ | & $bash.Source -s -- $payload
-    $roundTrip = (($out -join '') -eq $payload)
+    $script = "printf '%s' '" + ($payload -replace "'", "'\''") + "'"
+    $previousOutputEncoding = $OutputEncoding
+    $previousConsoleEncoding = [Console]::OutputEncoding
+    $OutputEncoding = [Text.UTF8Encoding]::new($false)
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+    try {
+        $out = $script | & $bash.Source -s
+    } finally {
+        $OutputEncoding = $previousOutputEncoding
+        [Console]::OutputEncoding = $previousConsoleEncoding
+    }
+    $stdinRoundTrip = (($out -join '') -eq $payload)
 }
 
 [PSCustomObject]@{
     RemainingRiskyCallSites = $hits.Count
     BashPath                = if ($bash) { $bash.Source } else { $null }
-    VerbatimRoundTrip       = $roundTrip
+    StdinRoundTrip          = $stdinRoundTrip
 }
 ```
 
-- **PASS**: `RemainingRiskyCallSites -eq 0` AND (`VerbatimRoundTrip` is `$null` because no Git Bash is installed, or `$true`).
+- **PASS**: `RemainingRiskyCallSites -eq 0` AND (`StdinRoundTrip` is `$null` because no Git Bash is installed, or `$true`: the payload — apostrophe, `$(...)`, backticks, and non-ASCII characters — survived the UTF-8 stdin channel byte-for-byte, proving both the stdin encoding and the single-quote escaping).
 
 ## Rollback
 
@@ -157,6 +173,9 @@ No persistent system state is modified. Revert script edits with `git checkout -
 - `$PSNativeCommandArgumentPassing = 'Standard'` (PowerShell 7.3+) changes quoting for native `.exe` arguments, not how `bash.exe`, `cmd.exe`, or `pwsh -Command` re-parse an embedded script.
 - The PowerShell backtick-before-dollar trick (`` "`$(cmd)" ``) forces a literal `$(cmd)`, but it is fragile once quotes are nested; use a single-quoted string or a here-string instead.
 - The stop-parsing token `--%` passes the remainder literally but disables variable expansion and behaves differently in `powershell.exe` and `pwsh`.
+- `$OutputEncoding` sets the bytes PowerShell writes into a native process's stdin (ASCII in Windows PowerShell 5.1, UTF-8 in `pwsh` 7); `[Console]::OutputEncoding` sets how native stdout is decoded. A round trip that fixes only one of them still shows `?` or mojibake on legacy code pages.
+- A PowerShell-quoted argument word is re-parsed by the receiving Bash, which expands `$(...)` and backticks inside it: `bash -s -- $payload` executes that payload instead of forwarding it. Send data through stdin, an environment variable, or a file.
+- `powershell.exe -File` reads a BOM-less UTF-8 script as ANSI on a legacy code page; save snippets that contain non-ASCII literals as UTF-8 with BOM, or run them through `pwsh`.
 - `wsl.exe` adds another parse layer and path conversion; use `wsl -- bash -s --` with stdin (see `wsl-nested-quoting-and-mnt-io`).
 - MSYS2 rewrites `/`-leading arguments before native Windows tools see them (see `runtime-crlf-jq-and-msys-pathconv`).
 - Bash `!` history expansion applies only to interactive shells; `set +H` disables it in scripts.
