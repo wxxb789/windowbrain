@@ -80,23 +80,35 @@ Any prompt-, LLM-, or file-derived text containing `$(`, a backtick, or an apost
 
 1. **Stop embedding data in command lines; pass it through a file or stdin.**
    - PowerShell to native CLI text flags: `gh pr create --body-file <path>`, `git commit -F <path>`, `az rest --body @<path>`.
-   - PowerShell to Bash: write the script to a UTF-8 LF-only file and run `bash <file>`, with payload text in the script body or an environment variable; never `bash -c "..."`, and never as an argv word, because the receiving Bash re-parses a PowerShell-quoted argument and expands `$(...)` and backticks inside it. Piping a PowerShell string into `bash -s` appends a `\r\n` terminator, which becomes a stray `\r` on the script's last line.
+   - PowerShell to Bash: pipe the script through `bash -s` with payload text in an environment variable and a comment as the last line, so the `\r\n` terminator that PowerShell appends to piped strings lands inside that comment (add the variable to `WSLENV` when `bash` resolves to `wsl.exe`); never `bash -c "..."`, and never as an argv word, because the receiving Bash re-parses a PowerShell-quoted argument and expands `$(...)` and backticks inside it.
    - Bash to PowerShell: `pwsh -NoProfile -File script.ps1 <args>`; never `pwsh -Command "..."`.
    - PowerShell to `cmd.exe`: avoid it; invoke the real `.exe` from PowerShell with an argv array.
 
 ```powershell
-[IO.File]::WriteAllText($bodyPath, $body, [Text.UTF8Encoding]::new($false))
-gh pr create --title 'fix: quoting' --body-file $bodyPath
-git commit -F $messagePath
+$tempRoot = Join-Path ([IO.Path]::GetTempPath()) ('wb-' + [guid]::NewGuid().ToString('N'))
+[void][IO.Directory]::CreateDirectory($tempRoot)
+$body = 'PR body text'
+$payload = 'literal $(...) and `backticks`'
+$bodyPath = Join-Path $tempRoot 'body.md'
+$messagePath = Join-Path $tempRoot 'message.txt'
+$previousWslEnv = $env:WSLENV
+try {
+    [IO.File]::WriteAllText($bodyPath, $body, [Text.UTF8Encoding]::new($false))
+    gh pr create --title 'fix: quoting' --body-file $bodyPath
+    [IO.File]::WriteAllText($messagePath, "subject line`n`nbody line", [Text.UTF8Encoding]::new($false))
+    git commit -F $messagePath
 
-$env:WB_PAYLOAD = $payload
-$body = @'
+    $env:WB_PAYLOAD = $payload
+    $env:WSLENV = (@($previousWslEnv, 'WB_PAYLOAD') | Where-Object { $_ }) -join ':'
+    @'
 printf '%s\n' "$WB_PAYLOAD"
-'@
-[IO.File]::WriteAllText($scriptPath, ($body -replace "`r`n", "`n"), [Text.UTF8Encoding]::new($false))
-bash $scriptPath
-Remove-Item -LiteralPath $scriptPath
-Remove-Item Env:WB_PAYLOAD
+# last line stays a comment: the appended \r\n lands here, not on the command
+'@ | bash -s
+} finally {
+    Remove-Item Env:WB_PAYLOAD -ErrorAction SilentlyContinue
+    if ($null -eq $previousWslEnv) { Remove-Item Env:WSLENV -ErrorAction SilentlyContinue } else { $env:WSLENV = $previousWslEnv }
+    Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue
+}
 ```
 
 2. **Escape apostrophes per shell** when a single-quoted literal is unavoidable:
@@ -182,7 +194,7 @@ No persistent system state is modified. Revert script edits with `git checkout -
 - A PowerShell-quoted argument word is re-parsed by the receiving Bash, which expands `$(...)` and backticks inside it: `bash -s -- $payload` executes that payload instead of forwarding it. Send data through stdin, an environment variable, or a file.
 - `git commit -F -` discards the appended `\r` only because the default `--cleanup=strip`/`whitespace` trims trailing whitespace per line; `--cleanup=verbatim` keeps the carriage return in the message.
 - `powershell.exe -File` reads a BOM-less UTF-8 script as ANSI on a legacy code page; save snippets that contain non-ASCII literals as UTF-8 with BOM, or run them through `pwsh`.
-- `wsl.exe` adds another parse layer and path conversion, and forwards only the environment variables named in `WSLENV` (`WSLENV=WB_PAYLOAD`), so `bash -s` with an LF-only script or a script file is the safer channel (see `wsl-nested-quoting-and-mnt-io`).
+- `wsl.exe` adds another parse layer and path conversion: it forwards only the environment variables named in `WSLENV` (`WSLENV=WB_PAYLOAD`), and a Windows path argument such as `C:\temp\x.sh` does not exist inside the distro (`/mnt/c/temp/x.sh`), so stdin scripts or converted paths are the safe channel (see `wsl-nested-quoting-and-mnt-io`).
 - MSYS2 rewrites `/`-leading arguments before native Windows tools see them (see `runtime-crlf-jq-and-msys-pathconv`).
 - Bash `!` history expansion applies only to interactive shells; `set +H` disables it in scripts.
 - `pwsh` to `.cmd` wrappers truncates at newlines and splits `&`; use `--*-file` (see `pwsh-cmd-wrapper-arg-mangling`).
