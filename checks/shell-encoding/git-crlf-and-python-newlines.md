@@ -265,16 +265,18 @@ Add binary and Windows-script exceptions below the root rule as needed, for exam
 4. **Normalize already-corrupted files and re-stage** (refuses a working tree with any change other than `.gitattributes`, because `git add --renormalize .` stages every modified tracked file; commit or stash unrelated work, or scope the command with `git add --renormalize -- <paths>`):
 
 ```powershell
-$repoRoot = (& git rev-parse --show-toplevel 2>$null)
-if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
-    throw 'Run this inside the repository.'
+& {
+    $repoRoot = (& git rev-parse --show-toplevel 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
+        throw 'Run this inside the repository.'
+    }
+    $unrelated = @(& git -C $repoRoot status --porcelain 2>$null |
+        Where-Object { ($_.Substring(3).Trim('"')) -ne '.gitattributes' })
+    if ($unrelated.Count -gt 0) {
+        throw "Working tree has $($unrelated.Count) unrelated change(s); commit or stash them, or scope the renormalize: git add --renormalize -- <paths>"
+    }
+    & git -C $repoRoot add --renormalize .
 }
-$unrelated = @(& git -C $repoRoot status --porcelain 2>$null |
-    Where-Object { ($_.Substring(3).Trim('"')) -ne '.gitattributes' })
-if ($unrelated.Count -gt 0) {
-    throw "Working tree has $($unrelated.Count) unrelated change(s); commit or stash them, or scope the renormalize: git add --renormalize -- <paths>"
-}
-& git -C $repoRoot add --renormalize .
 ```
 
 5. **Verify the exact touched files before committing**:
@@ -306,31 +308,33 @@ $autoCrlf = if ($inRepo) { (& git -C $repoRoot config --get core.autocrlf 2>$nul
 ## Rollback
 
 ```powershell
-# Restore Git for Windows default if a legacy Windows-only workflow requires CRLF checkouts
-git config --global core.autocrlf true
+& {
+    # Restore Git for Windows default if a legacy Windows-only workflow requires CRLF checkouts
+    git config --global core.autocrlf true
 
-# Remove a root rule added by this check (keep any pre-existing specific rules)
-$repoRoot = (& git rev-parse --show-toplevel 2>$null)
-if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
-    throw 'Run this rollback inside the repository.'
-}
-$attrs = Join-Path $repoRoot '.gitattributes'
-& git -C $repoRoot cat-file -e 'HEAD:.gitattributes' 2>$null
-if ($LASTEXITCODE -eq 0) {
-    & git -C $repoRoot checkout HEAD -- .gitattributes
-} elseif (Test-Path -LiteralPath $attrs) {
-    $body = [IO.File]::ReadAllText($attrs)
-    $stripped = $body -replace '(?m)^\* text=auto eol=lf\r?\n', ''
-    [IO.File]::WriteAllText($attrs, $stripped, [Text.UTF8Encoding]::new($false))
-    & git -C $repoRoot rm --cached --quiet --force -- .gitattributes 2>$null
-    if (-not $stripped.Trim()) {
-        Remove-Item -LiteralPath $attrs -Force
+    # Remove a root rule added by this check (keep any pre-existing specific rules)
+    $repoRoot = (& git rev-parse --show-toplevel 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
+        throw 'Run this rollback inside the repository.'
     }
-}
+    $attrs = Join-Path $repoRoot '.gitattributes'
+    & git -C $repoRoot cat-file -e 'HEAD:.gitattributes' 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        & git -C $repoRoot checkout HEAD -- .gitattributes
+    } elseif (Test-Path -LiteralPath $attrs) {
+        $body = [IO.File]::ReadAllText($attrs)
+        $stripped = $body -replace '(?m)^\* text=auto eol=lf\r?\n', ''
+        [IO.File]::WriteAllText($attrs, $stripped, [Text.UTF8Encoding]::new($false))
+        & git -C $repoRoot rm --cached --quiet --force -- .gitattributes 2>$null
+        if (-not $stripped.Trim()) {
+            Remove-Item -LiteralPath $attrs -Force
+        }
+    }
 
-# Revert file rewrites
-$touchedPaths = @('<path-1>', '<path-2>')
-git checkout -- $touchedPaths
+    # Revert file rewrites
+    $touchedPaths = @('<path-1>', '<path-2>')
+    git checkout -- $touchedPaths
+}
 ```
 
 ## Edge Cases
@@ -342,6 +346,7 @@ git checkout -- $touchedPaths
 - `Path.read_text()` also translates CRLF to LF; a byte-preserving edit must use `read_bytes()`/`write_bytes()`.
 - The write-site scan balances each `open(...)`/`write_text(...)` call and inspects only that call expression; calls whose mode is not a string literal (`open(path, mode_var)`) and wrappers such as `codecs.open` are not classified and require manual review.
 - Rollback restores the committed `.gitattributes` when one exists; when `Fix` created the file from scratch, Rollback unstages it and deletes it only if no other rules remain.
+- `Fix` step 4 and `Rollback` are single `& { ... }` blocks so their `throw` guards halt the whole snippet under `-File`, `-Command -`, and interactive paste; unwrapped, the later blank-line-delimited chunks would still stage or revert files after the guard rejected the tree.
 - `git diff --check` with default `cr-at-eol` does not flag CRLF in newly added files; `git ls-files --eol` is authoritative.
 - `.editorconfig` and `dotnet format` can disagree with LF-only CI when the local checkout is CRLF; keep `.editorconfig` aligned to the same rules.
 - Repositories without a `.gitattributes` are not automatically defective; only add the root rule when the project actually enforces LF in CI.

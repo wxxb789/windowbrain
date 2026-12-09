@@ -37,36 +37,38 @@ Any prompt-, LLM-, or file-derived text containing `$(`, a backtick, or an apost
 ## Detect (Read-Only)
 
 ```powershell
-$repoRoot = (& git rev-parse --show-toplevel 2>$null)
-if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
-    [PSCustomObject]@{ Status = 'SKIP'; Reason = 'Run inside a Git repository to audit cross-shell call sites' }
-    return
-}
+& {
+    $repoRoot = (& git rev-parse --show-toplevel 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
+        [PSCustomObject]@{ Status = 'SKIP'; Reason = 'Run inside a Git repository to audit cross-shell call sites' }
+        return
+    }
 
-$files = @(& git -C $repoRoot ls-files '*.ps1' '*.psm1' '*.cmd' '*.bat' |
-    ForEach-Object { Join-Path $repoRoot $_ } | Where-Object { Test-Path $_ })
-if ($files.Count -eq 0) {
-    [PSCustomObject]@{ Status = 'SKIP'; Reason = 'No tracked PowerShell or batch scripts in repository' }
-    return
-}
+    $files = @(& git -C $repoRoot ls-files '*.ps1' '*.psm1' '*.cmd' '*.bat' |
+        ForEach-Object { Join-Path $repoRoot $_ } | Where-Object { Test-Path $_ })
+    if ($files.Count -eq 0) {
+        [PSCustomObject]@{ Status = 'SKIP'; Reason = 'No tracked PowerShell or batch scripts in repository' }
+        return
+    }
 
-$patterns = @(
-    'bash(?:\.exe)?\s+-[A-Za-z]*c\s+"[^"]*[$`]'
-    'sh(?:\.exe)?\s+-[A-Za-z]*c\s+"[^"]*[$`]'
-    'wsl(?:\.exe)?\b.*bash.*-[A-Za-z]*c\s+"[^"]*[$`]'
-    'pwsh(?:\.exe)?\s+-[Cc]ommand\s+"[^"]*\$[\(A-Za-z_]'
-    "cmd(?:\.exe)?\s+/[cC]\s+'[^']*'"
-    'bash(?:\.exe)?\s+-[A-Za-z]*c\s+"[^"]*%[A-Za-z_][A-Za-z0-9_]*%'
-)
+    $patterns = @(
+        'bash(?:\.exe)?\s+-[A-Za-z]*c\s+"[^"]*[$`]'
+        'sh(?:\.exe)?\s+-[A-Za-z]*c\s+"[^"]*[$`]'
+        'wsl(?:\.exe)?\b.*bash.*-[A-Za-z]*c\s+"[^"]*[$`]'
+        'pwsh(?:\.exe)?\s+-[Cc]ommand\s+"[^"]*\$[\(A-Za-z_]'
+        "cmd(?:\.exe)?\s+/[cC]\s+'[^']*'"
+        'bash(?:\.exe)?\s+-[A-Za-z]*c\s+"[^"]*%[A-Za-z_][A-Za-z0-9_]*%'
+    )
 
-$risky = @($files | ForEach-Object { Select-String -LiteralPath $_ -Pattern $patterns } | Select-Object -First 20 Path, LineNumber, Line)
-$bashSources = @(Get-Command bash -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source } | Where-Object { $_ })
+    $risky = @($files | ForEach-Object { Select-String -LiteralPath $_ -Pattern $patterns } | Select-Object -First 20 Path, LineNumber, Line)
+    $bashSources = @(Get-Command bash -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source } | Where-Object { $_ })
 
-[PSCustomObject]@{
-    Status        = if ($risky.Count -gt 0) { 'FAIL' } else { 'PASS' }
-    RiskyCount    = $risky.Count
-    RiskyCallSites = $risky
-    BashSources   = $bashSources
+    [PSCustomObject]@{
+        Status        = if ($risky.Count -gt 0) { 'FAIL' } else { 'PASS' }
+        RiskyCount    = $risky.Count
+        RiskyCallSites = $risky
+        BashSources   = $bashSources
+    }
 }
 ```
 
@@ -160,4 +162,5 @@ No persistent system state is modified. Revert script edits with `git checkout -
 - Bash `!` history expansion applies only to interactive shells; `set +H` disables it in scripts.
 - `pwsh` to `.cmd` wrappers truncates at newlines and splits `&`; use `--*-file` (see `pwsh-cmd-wrapper-arg-mangling`).
 - Untrusted arguments that reach `.cmd`/`.bat` wrappers are a command-injection surface, not only a quoting bug (see `windows-cmd-shim-batbadbut-injection`).
+- `Detect` is a single `& { ... }` block so its early `return` ends the whole scan. PowerShell executes blank-line-delimited chunks separately for piped (`-Command -`) or pasted input; without the wrapper the chunk after `return` still runs and emits a second `PASS` object after the `SKIP` one.
 - The `Detect` scan covers tracked `*.ps1`, `*.psm1`, `*.cmd`, and `*.bat` files only; cross-shell invocations embedded in `.py`, `.ts`, `.js`, or `.sh` wrappers are outside the static scan.

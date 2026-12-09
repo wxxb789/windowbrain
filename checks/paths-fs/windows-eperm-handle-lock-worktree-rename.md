@@ -134,71 +134,73 @@ For a process that only holds the directory as its CWD (no path in `CommandLine`
 2. **Remove the worktree from outside it, after proving it is clean and unlocked** (the guard below refuses the caller's own CWD, the primary working tree, an unregistered path, a `git worktree lock`, and uncommitted or untracked files before any delete; set `$allowDirtyRemoval = $true` only after archiving uncommitted work, and the native `rmdir` fallback runs only after Git has unregistered the worktree):
 
 ```powershell
-$target = [IO.Path]::GetFullPath('<TARGET_DIR>').TrimEnd('\')
-$allowDirtyRemoval = $false
-$repoRoot = (& git rev-parse --show-toplevel 2>$null)
-if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
-    throw 'Run this fix inside the repository that owns the worktree.'
-}
-$current = [IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\')
-if ($current -ieq $target -or $current.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Current directory '$current' is inside '$target'; run this from outside the worktree."
-}
+& {
+    $target = [IO.Path]::GetFullPath('<TARGET_DIR>').TrimEnd('\')
+    $allowDirtyRemoval = $false
+    $repoRoot = (& git rev-parse --show-toplevel 2>$null)
+    if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
+        throw 'Run this fix inside the repository that owns the worktree.'
+    }
+    $current = [IO.Path]::GetFullPath((Get-Location).Path).TrimEnd('\')
+    if ($current -ieq $target -or $current.StartsWith($target + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Current directory '$current' is inside '$target'; run this from outside the worktree."
+    }
 
-$porcelain = @(& git -C $repoRoot worktree list --porcelain 2>$null)
-$stanzas = ($porcelain -join "`n") -split "`r?`n`r?`n"
-$targetKey = $target.Replace('/', '\').TrimEnd('\').ToLowerInvariant()
-$primaryKey = $null
-$registered = $false
-$locked = $false
-foreach ($stanza in $stanzas) {
-    $pathLine = @($stanza -split "`r?`n" | Where-Object { $_ -like 'worktree *' }) | Select-Object -First 1
-    if (-not $pathLine) { continue }
-    $pathKey = $pathLine.Substring('worktree '.Length).Replace('/', '\').TrimEnd('\').ToLowerInvariant()
-    if (-not $primaryKey) { $primaryKey = $pathKey }
-    if ($pathKey -eq $targetKey) {
-        $registered = $true
-        $locked = @($stanza -split "`r?`n" | Where-Object { $_ -like 'locked*' }).Count -gt 0
+    $porcelain = @(& git -C $repoRoot worktree list --porcelain 2>$null)
+    $stanzas = ($porcelain -join "`n") -split "`r?`n`r?`n"
+    $targetKey = $target.Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+    $primaryKey = $null
+    $registered = $false
+    $locked = $false
+    foreach ($stanza in $stanzas) {
+        $pathLine = @($stanza -split "`r?`n" | Where-Object { $_ -like 'worktree *' }) | Select-Object -First 1
+        if (-not $pathLine) { continue }
+        $pathKey = $pathLine.Substring('worktree '.Length).Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+        if (-not $primaryKey) { $primaryKey = $pathKey }
+        if ($pathKey -eq $targetKey) {
+            $registered = $true
+            $locked = @($stanza -split "`r?`n" | Where-Object { $_ -like 'locked*' }).Count -gt 0
+        }
     }
-}
-if (-not $registered -or $targetKey -eq $primaryKey) {
-    throw "'$target' is the primary working tree or not a registered linked worktree; refusing the recursive delete."
-}
-if ($locked) {
-    throw "'$target' is protected by git worktree lock; unlock it deliberately with: git worktree unlock '$target'"
-}
-$dirty = @()
-if (Test-Path -LiteralPath $target) {
-    $dirty = @(& git -C $target status --porcelain --untracked-files=normal 2>$null)
-    if ($LASTEXITCODE -ne 0) {
-        throw "Cannot read worktree status of '$target'; close the holder found in step 1 and re-run."
+    if (-not $registered -or $targetKey -eq $primaryKey) {
+        throw "'$target' is the primary working tree or not a registered linked worktree; refusing the recursive delete."
     }
-}
-if ($dirty.Count -gt 0 -and -not $allowDirtyRemoval) {
-    throw "'$target' has $($dirty.Count) uncommitted or untracked entries; commit, stash, or archive them, or opt in with `$allowDirtyRemoval = `$true after backing them up."
-}
+    if ($locked) {
+        throw "'$target' is protected by git worktree lock; unlock it deliberately with: git worktree unlock '$target'"
+    }
+    $dirty = @()
+    if (Test-Path -LiteralPath $target) {
+        $dirty = @(& git -C $target status --porcelain --untracked-files=normal 2>$null)
+        if ($LASTEXITCODE -ne 0) {
+            throw "Cannot read worktree status of '$target'; close the holder found in step 1 and re-run."
+        }
+    }
+    if ($dirty.Count -gt 0 -and -not $allowDirtyRemoval) {
+        throw "'$target' has $($dirty.Count) uncommitted or untracked entries; commit, stash, or archive them, or opt in with `$allowDirtyRemoval = `$true after backing them up."
+    }
 
-for ($attempt = 1; $attempt -le 10; $attempt++) {
-    if (-not (Test-Path -LiteralPath $target)) { break }
-    if ($allowDirtyRemoval) {
-        & git -C $repoRoot worktree remove --force $target
-    } else {
-        & git -C $repoRoot worktree remove $target
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+        if (-not (Test-Path -LiteralPath $target)) { break }
+        if ($allowDirtyRemoval) {
+            & git -C $repoRoot worktree remove --force $target
+        } else {
+            & git -C $repoRoot worktree remove $target
+        }
+        if ($LASTEXITCODE -eq 0) { break }
+        Start-Sleep -Milliseconds (100 * $attempt)
     }
-    if ($LASTEXITCODE -eq 0) { break }
-    Start-Sleep -Milliseconds (100 * $attempt)
-}
 
-$stillRegistered = @(& git -C $repoRoot worktree list --porcelain 2>$null |
-    Where-Object { $_ -like 'worktree *' } |
-    Where-Object { $_.Substring('worktree '.Length).Replace('/', '\').TrimEnd('\').ToLowerInvariant() -eq $targetKey }).Count -gt 0
-if (Test-Path -LiteralPath $target) {
-    if ($stillRegistered) {
-        throw "git worktree remove still fails for '$target' while it remains registered; stop the holder found in step 1 and re-run."
+    $stillRegistered = @(& git -C $repoRoot worktree list --porcelain 2>$null |
+        Where-Object { $_ -like 'worktree *' } |
+        Where-Object { $_.Substring('worktree '.Length).Replace('/', '\').TrimEnd('\').ToLowerInvariant() -eq $targetKey }).Count -gt 0
+    if (Test-Path -LiteralPath $target) {
+        if ($stillRegistered) {
+            throw "git worktree remove still fails for '$target' while it remains registered; stop the holder found in step 1 and re-run."
+        }
+        cmd.exe /c "rmdir /s /q `"$target`""
     }
-    cmd.exe /c "rmdir /s /q `"$target`""
+    & git worktree prune
 }
-& git worktree prune
 ```
 
 3. **Make Node delete/replace paths retry-aware**:
@@ -276,5 +278,6 @@ git checkout -- '<FILE>'
 - Never use Git Bash `rm -rf` on directories containing pnpm/junction reparse points; use `cmd /c rmdir /s /q` (see `orphan-processes-and-junction-rm`).
 - `git worktree remove --force` only bypasses uncommitted-changes protection, not Windows handle locks.
 - The removal guard refuses a locked worktree (`git worktree unlock` first) and a worktree with any `git status --porcelain` entry; the `cmd.exe /c rmdir /s /q` fallback is reachable only when Git already unregistered the worktree and left a half-deleted tree behind (long paths, handle locks released mid-delete).
+- `Fix` step 2 is a single `& { ... }` block so any `throw` aborts the whole snippet. PowerShell executes blank-line-delimited chunks separately for piped (`-Command -`) or pasted input; without the wrapper a `throw` ends only its own chunk and the `git worktree remove` / `cmd.exe /c rmdir /s /q` chunks still run against the rejected directory.
 - Long paths can make `git worktree remove` fail mid-delete and leave an unregistered half-tree (see `long-paths`); delete the remainder natively and run `git worktree prune`.
 - POSIX containers and WSL filesystems inside `ext4` do not share these semantics; the same code can pass there and fail only on NTFS.
