@@ -44,7 +44,7 @@ read https://github.com/wxxb789/windowbrain and diagnose this error on my Window
 | WSL2 互操作 | `checks/wsl-interop/` | `wsl.exe` 嵌套引用陷阱、`/mnt/c` I/O 延迟、代理/localhost 转发 |
 | 工具链与 MCP | `checks/toolchain-mcp/` | `npx`/`uvx` shim 冲突、跨 Shell `PATH` 漂移、UAC 边界、企业代理/CA 证书 |
 
-当前共 45 个检查，覆盖 6 个分类。完整索引见 [`checks/INDEX.md`](checks/INDEX.md)。
+当前共 48 个检查，覆盖 6 个分类。完整索引见 [`checks/INDEX.md`](checks/INDEX.md)。
 
 ## 仓库结构
 
