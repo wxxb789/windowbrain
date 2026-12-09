@@ -86,7 +86,7 @@ $status = if ($installed.Count -eq 0 -and $resolved.Count -eq 0) {
 
 ## Fix
 
-1. **Persist the launcher directory in User `PATH` through the registry** (idempotent; deduplicates the entry and moves it to the front so the WinGet link wins over stale duplicates). The snippet reads the raw value with `DoNotExpandEnvironmentNames` and writes it back as `RegistryValueKind.ExpandString`, so existing `%USERPROFILE%`-style tokens and the `REG_EXPAND_SZ` type survive; it then broadcasts `WM_SETTINGCHANGE` so Explorer and newly spawned shells re-read the environment. Before the first write it snapshots the pre-fix value (existence, `RegistryValueKind`, raw string) to `%LOCALAPPDATA%\Windowbrain\nonlogin-path-missing-winget-mise.path.snapshot.json`, and it writes nothing when the launcher is already the first entry:
+1. **Persist the launcher directory in User `PATH` through the registry** (idempotent; deduplicates the entry and moves it to the front so the WinGet link wins over stale duplicates). The snippet reads the raw value with `DoNotExpandEnvironmentNames` and writes it back as `RegistryValueKind.ExpandString`, so existing `%USERPROFILE%`-style tokens and the `REG_EXPAND_SZ` type survive; it then broadcasts `WM_SETTINGCHANGE` so Explorer and newly spawned shells re-read the environment. Before the first write it snapshots the pre-fix value (existence, `RegistryValueKind`, raw string) to `%LOCALAPPDATA%\Windowbrain\nonlogin-path-missing-winget-mise.path.snapshot.json`; snapshot creation and writing use `-ErrorAction Stop`, so an unwritable snapshot directory aborts before the registry is touched. The block writes nothing when the launcher is already the first entry:
 
 ```powershell
 & {
@@ -130,12 +130,12 @@ $status = if ($installed.Count -eq 0 -and $resolved.Count -eq 0) {
         $snapshotDir = Join-Path $env:LOCALAPPDATA 'Windowbrain'
         $snapshotPath = Join-Path $snapshotDir 'nonlogin-path-missing-winget-mise.path.snapshot.json'
         if (-not (Test-Path -LiteralPath $snapshotPath)) {
-            New-Item -ItemType Directory -Path $snapshotDir -Force | Out-Null
+            New-Item -ItemType Directory -Path $snapshotDir -Force -ErrorAction Stop | Out-Null
             [PSCustomObject]@{
                 ValueExists = $hadUserPath
                 ValueKind   = if ($hadUserPath) { $environment.GetValueKind('Path').ToString() } else { 'None' }
                 RawValue    = $rawUserPath
-            } | ConvertTo-Json | Set-Content -LiteralPath $snapshotPath -Encoding utf8
+            } | ConvertTo-Json | Set-Content -LiteralPath $snapshotPath -Encoding utf8 -ErrorAction Stop
         }
         [Microsoft.Win32.Registry]::SetValue(
             'HKEY_CURRENT_USER\Environment',
