@@ -30,8 +30,6 @@ Git for Windows defaults to `core.autocrlf=true`, converting LF files to CRLF on
 
 ```powershell
 $hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
-$autoCrlf = if ($hasGit) { (git config --global --get core.autocrlf 2>$null) } else { 'NO_GIT' }
-$safeCrlf = if ($hasGit) { (git config --global --get core.safecrlf 2>$null) } else { 'NO_GIT' }
 
 $repoRoot = $null
 if ($hasGit) {
@@ -39,6 +37,13 @@ if ($hasGit) {
     if ($LASTEXITCODE -eq 0) { $repoRoot = $candidate }
 }
 $inRepo = [bool]$repoRoot
+
+$autoCrlf = if (-not $hasGit) { 'NO_GIT' }
+    elseif ($inRepo) { (& git -C $repoRoot config --get core.autocrlf 2>$null) }
+    else { (& git config --global --get core.autocrlf 2>$null) }
+$safeCrlf = if (-not $hasGit) { 'NO_GIT' }
+    elseif ($inRepo) { (& git -C $repoRoot config --get core.safecrlf 2>$null) }
+    else { (& git config --global --get core.safecrlf 2>$null) }
 
 $eol = if ($inRepo) { @(& git -C $repoRoot ls-files --eol 2>$null) } else { @() }
 $indexBad = @($eol | Where-Object {
@@ -79,13 +84,13 @@ $status = if (-not $hasGit) { 'SKIP' }
 }
 ```
 
-- **PASS**: `Status -eq 'PASS'` (`Git_CoreAutoCrlf` is `input`/`false`, no `i/crlf` or `i/mixed` index entries outside explicit `eol=crlf` attributes, and no Python text write whose call site lacks `newline=`).
+- **PASS**: `Status -eq 'PASS'` (`Git_CoreAutoCrlf` is unset, `input`, or `false`; no `i/crlf` or `i/mixed` index entries outside explicit `eol=crlf` attributes; no Python text write whose call site lacks `newline=`).
 - **FAIL**: `Status -eq 'FAIL'` (`Git_CoreAutoCrlf -eq 'true'`, or unexpected `i/crlf`/`i/mixed` index entries, or unsafe Python write sites).
 - **SKIP**: `Status -eq 'SKIP'` (`git` is not installed).
 
 ## Fix
 
-1. **Prevent Git from rewriting LF checkouts to CRLF**:
+1. **Prevent Git from rewriting LF checkouts to CRLF** (a repository-local `core.autocrlf` overrides the global value; run the same command inside that repo without `--global`):
 
 ```powershell
 git config --global core.autocrlf input
@@ -111,7 +116,7 @@ $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 if ($LASTEXITCODE -eq 0 -and $repoRoot) {
     $attrs = Join-Path $repoRoot '.gitattributes'
     $body = if (Test-Path -LiteralPath $attrs) { [IO.File]::ReadAllText($attrs) } else { '' }
-    if ($body -notmatch '(?m)^\* text=auto') {
+    if ($body -notmatch '(?m)^\*\s+text=auto\s+eol=lf\s*$') {
         $updated = '* text=auto eol=lf' + "`n" + $body
         [IO.File]::WriteAllText($attrs, $updated, [Text.UTF8Encoding]::new($false))
     }
@@ -140,17 +145,18 @@ git ls-files --eol -- $touchedPaths
 ```powershell
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 $touchedPaths = @('<path-1>', '<path-2>')
-$eol = if ($LASTEXITCODE -eq 0 -and $repoRoot) { @(& git -C $repoRoot ls-files --eol -- $touchedPaths 2>$null) } else { @() }
-$autoCrlf = (git config --global --get core.autocrlf 2>$null)
+$inRepo = ($LASTEXITCODE -eq 0 -and $repoRoot)
+$eol = if ($inRepo) { @(& git -C $repoRoot ls-files --eol -- $touchedPaths 2>$null) } else { @() }
+$autoCrlf = if ($inRepo) { (& git -C $repoRoot config --get core.autocrlf 2>$null) } else { $null }
 
 [PSCustomObject]@{
     Git_CoreAutoCrlf = $autoCrlf
     TouchedFileEol   = $eol
-    BadIndexCount    = @($eol | Where-Object { $_ -match '^i/(?:crlf|mixed)\s' }).Count
+    BadIndexCount    = @($eol | Where-Object { $_ -match '^i/(?:crlf|mixed)\s' -and $_ -notmatch 'attr/[^\t]*eol=crlf' }).Count
 }
 ```
 
-- **PASS**: `Git_CoreAutoCrlf` is `input` or `false`, and every touched text file reports `i/lf` (except paths explicitly pinned to `eol=crlf`). Re-run `Detect (Read-Only)` and confirm `UnsafePythonWrites -eq 0`.
+- **PASS**: `Git_CoreAutoCrlf` is unset, `input`, or `false`, and every touched text file reports `i/lf` (except paths explicitly pinned to `eol=crlf`). Re-run `Detect (Read-Only)` and confirm `UnsafePythonWrites -eq 0`.
 
 ## Rollback
 
@@ -170,6 +176,7 @@ git checkout -- $touchedPaths
 
 ## Edge Cases
 
+- The `Detect` block reads the effective `core.autocrlf` (system, global, and repository-local), so a repository-local `true` is reported even when the global value is `false`.
 - Repositories with an explicit `.gitattributes` override `core.autocrlf` per path; honor `eol=lf`/`eol=crlf` rules over global settings.
 - `.gitattributes` last-match-wins: put `* text=auto eol=lf` before `*.cmd text eol=crlf`-style exceptions.
 - `open(..., newline="")` disables translation and keeps the exact newline bytes; binary mode (`"rb"`/`"wb"`) never translates.

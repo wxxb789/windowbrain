@@ -127,10 +127,23 @@ Get-CimInstance Win32_Process |
 
 For a process that only holds the directory as its CWD (no path in `CommandLine`), close or restart that agent session, or find the handle with Sysinternals `handle.exe <TARGET_DIR>` / Resource Monitor.
 
-2. **Remove the worktree from outside it, with bounded retries**:
+2. **Remove the worktree from outside it, with bounded retries** (the guard below refuses the primary working tree or an unregistered path before any recursive delete):
 
 ```powershell
-$target = '<TARGET_DIR>'
+$target = ('<TARGET_DIR>').TrimEnd('\')
+$repoRoot = (& git rev-parse --show-toplevel 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
+    throw 'Run this fix inside the repository that owns the worktree.'
+}
+$listed = @(& git -C $repoRoot worktree list --porcelain 2>$null |
+    Where-Object { $_ -like 'worktree *' } |
+    ForEach-Object { $_.Substring('worktree '.Length) })
+$targetKey = $target.Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+$primaryKey = if ($listed.Count -gt 0) { $listed[0].Replace('/', '\').TrimEnd('\').ToLowerInvariant() } else { $null }
+$registered = @($listed | Where-Object { $_.Replace('/', '\').TrimEnd('\').ToLowerInvariant() -eq $targetKey }).Count -gt 0
+if (-not $registered -or $targetKey -eq $primaryKey) {
+    throw "'$target' is the primary working tree or not a registered linked worktree; refusing the recursive delete."
+}
 for ($attempt = 1; $attempt -le 10; $attempt++) {
     & git worktree remove --force $target
     if ($LASTEXITCODE -eq 0) { break }

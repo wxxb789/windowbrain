@@ -87,12 +87,19 @@ $status = if ($installed.Count -eq 0 -and $resolved.Count -eq 0) { 'SKIP' }
 ```powershell
 $miseExe = (Get-Command mise -ErrorAction SilentlyContinue).Source
 if (-not $miseExe) {
-    $miseExe = @(
+    $miseCandidates = @(
         (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\mise.exe')
         (Join-Path $env:LOCALAPPDATA 'Programs\mise\bin\mise.exe')
         (Join-Path $env:USERPROFILE '.local\bin\mise.exe')
         (Join-Path $env:USERPROFILE '.cargo\bin\mise.exe')
-    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+        (Join-Path $env:USERPROFILE 'scoop\shims\mise.exe')
+    )
+    $packagesRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+    if (Test-Path -LiteralPath $packagesRoot) {
+        $miseCandidates += @(Get-ChildItem -LiteralPath $packagesRoot -Directory -Filter 'jdx.mise*' -ErrorAction SilentlyContinue |
+            ForEach-Object { Join-Path $_.FullName 'mise\bin\mise.exe' })
+    }
+    $miseExe = $miseCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
 }
 if (-not $miseExe) {
     throw 'mise.exe not found; install it first: winget install --id jdx.mise --exact'
