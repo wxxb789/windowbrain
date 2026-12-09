@@ -49,9 +49,9 @@ $splitPath = {
     param([AllowNull()][string]$Value)
     @($Value -split ';' | ForEach-Object { $_.Trim().TrimEnd('\') } | Where-Object { $_ })
 }
-$userEntries = & $splitPath ([Environment]::GetEnvironmentVariable('Path', 'User'))
-$machineEntries = & $splitPath ([Environment]::GetEnvironmentVariable('Path', 'Machine'))
-$processEntries = & $splitPath $env:PATH
+$userEntries = @(& $splitPath ([Environment]::GetEnvironmentVariable('Path', 'User')))
+$machineEntries = @(& $splitPath ([Environment]::GetEnvironmentVariable('Path', 'Machine')))
+$processEntries = @(& $splitPath $env:PATH)
 $persistedLower = @(($userEntries + $machineEntries) | ForEach-Object { $_.ToLowerInvariant() })
 $processLower = @($processEntries | ForEach-Object { $_.ToLowerInvariant() })
 
@@ -86,7 +86,7 @@ $status = if ($installed.Count -eq 0 -and $resolved.Count -eq 0) {
 
 ## Fix
 
-1. **Persist the launcher directory in User `PATH` through the registry** (idempotent; deduplicates the entry and moves it to the front so the WinGet link wins over stale duplicates). The snippet reads the raw value with `DoNotExpandEnvironmentNames` and writes it back as `RegistryValueKind.ExpandString`, so existing `%USERPROFILE%`-style tokens and the `REG_EXPAND_SZ` type survive; it then broadcasts `WM_SETTINGCHANGE` so Explorer and newly spawned shells re-read the environment:
+1. **Persist the launcher directory in User `PATH` through the registry** (idempotent; deduplicates the entry and moves it to the front so the WinGet link wins over stale duplicates). The snippet reads the raw value with `DoNotExpandEnvironmentNames` and writes it back as `RegistryValueKind.ExpandString`, so existing `%USERPROFILE%`-style tokens and the `REG_EXPAND_SZ` type survive; it then broadcasts `WM_SETTINGCHANGE` so Explorer and newly spawned shells re-read the environment. Before the first write it snapshots the pre-fix value (existence, `RegistryValueKind`, raw string) to `%LOCALAPPDATA%\Windowbrain\nonlogin-path-missing-winget-mise.path.snapshot.json`, and it writes nothing when the launcher is already the first entry:
 
 ```powershell
 & {
@@ -116,19 +116,34 @@ $status = if ($installed.Count -eq 0 -and $resolved.Count -eq 0) {
         ([Environment]::ExpandEnvironmentVariables($Entry)).Trim().TrimEnd('\') -ieq $launcherDir
     }
     $environment = Get-Item -LiteralPath 'HKCU:\Environment' -ErrorAction SilentlyContinue
-    $rawUserPath = if ($environment) {
+    $hadUserPath = [bool]($environment -and ($environment.GetValueNames() -contains 'Path'))
+    $rawUserPath = if ($hadUserPath) {
         [string]$environment.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     } else { '' }
     $rawParts = @($rawUserPath -split ';' | Where-Object { $_.Trim() })
     $existing = @($rawParts | Where-Object { & $isLauncher $_ })
     $kept = @($rawParts | Where-Object { -not (& $isLauncher $_) })
     $lead = if ($existing.Count -gt 0) { $existing[0] } else { $launcherDir }
-    [Microsoft.Win32.Registry]::SetValue(
-        'HKEY_CURRENT_USER\Environment',
-        'Path',
-        ((@($lead) + $kept) -join ';'),
-        [Microsoft.Win32.RegistryValueKind]::ExpandString
-    )
+    $targetPath = (@($lead) + $kept) -join ';'
+
+    if ($targetPath -ne $rawUserPath) {
+        $snapshotDir = Join-Path $env:LOCALAPPDATA 'Windowbrain'
+        $snapshotPath = Join-Path $snapshotDir 'nonlogin-path-missing-winget-mise.path.snapshot.json'
+        if (-not (Test-Path -LiteralPath $snapshotPath)) {
+            New-Item -ItemType Directory -Path $snapshotDir -Force | Out-Null
+            [PSCustomObject]@{
+                ValueExists = $hadUserPath
+                ValueKind   = if ($hadUserPath) { $environment.GetValueKind('Path').ToString() } else { 'None' }
+                RawValue    = $rawUserPath
+            } | ConvertTo-Json | Set-Content -LiteralPath $snapshotPath -Encoding utf8
+        }
+        [Microsoft.Win32.Registry]::SetValue(
+            'HKEY_CURRENT_USER\Environment',
+            'Path',
+            $targetPath,
+            [Microsoft.Win32.RegistryValueKind]::ExpandString
+        )
+    }
 
     if (-not ('Wb.EnvironmentBroadcast' -as [type])) {
         Add-Type -Namespace Wb -Name EnvironmentBroadcast -MemberDefinition @'
@@ -179,18 +194,18 @@ if ($mise) {
 
 ```powershell
 & {
-    $launcherDir = '<LAUNCHER_DIR>'
-    $isLauncher = {
-        param([string]$Entry)
-        ([Environment]::ExpandEnvironmentVariables($Entry)).Trim().TrimEnd('\') -ieq $launcherDir
+    $snapshotPath = Join-Path (Join-Path $env:LOCALAPPDATA 'Windowbrain') 'nonlogin-path-missing-winget-mise.path.snapshot.json'
+    if (-not (Test-Path -LiteralPath $snapshotPath)) {
+        throw "No pre-fix snapshot at $snapshotPath; Fix records it before the first User PATH change. Restore HKCU:\Environment\Path by hand instead of guessing which entries to delete."
     }
-    $environment = Get-Item -LiteralPath 'HKCU:\Environment' -ErrorAction SilentlyContinue
-    $rawUserPath = if ($environment) {
-        [string]$environment.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-    } else { '' }
-    $newRaw = @($rawUserPath -split ';' | Where-Object { $_.Trim() -and -not (& $isLauncher $_) }) -join ';'
-    if ($newRaw) {
-        [Microsoft.Win32.Registry]::SetValue('HKEY_CURRENT_USER\Environment', 'Path', $newRaw, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+    $snapshot = Get-Content -LiteralPath $snapshotPath -Raw | ConvertFrom-Json
+    if ($snapshot.ValueExists) {
+        [Microsoft.Win32.Registry]::SetValue(
+            'HKEY_CURRENT_USER\Environment',
+            'Path',
+            [string]$snapshot.RawValue,
+            [Microsoft.Win32.RegistryValueKind]$snapshot.ValueKind
+        )
     } else {
         $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
         if ($key) {
@@ -198,6 +213,7 @@ if ($mise) {
             $key.Close()
         }
     }
+    Remove-Item -LiteralPath $snapshotPath -Force
 
     if (-not ('Wb.EnvironmentBroadcast' -as [type])) {
         Add-Type -Namespace Wb -Name EnvironmentBroadcast -MemberDefinition @'
@@ -210,14 +226,18 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wPa
 }
 ```
 
-- Re-run `Detect (Read-Only)` and confirm the launcher directory is no longer reported.
+- `Rollback` replays the snapshot: value existence, `REG_SZ`/`REG_EXPAND_SZ` kind, entry order, duplicates, and empty `;` segments come back byte-for-byte, then the snapshot file is deleted and `WM_SETTINGCHANGE` is broadcast.
+- Without a snapshot the block throws instead of editing `HKCU:\Environment\Path`, so a launcher directory WinGet already persisted is never deleted by a mistaken rollback.
+- The `$env:PATH` prepend `Fix` makes is process-scoped and disappears with the shell; only the registry value needs reverting.
+- Re-run `Detect (Read-Only)` and confirm `UserPathHasWinGetLinks` matches the pre-fix value.
 
 ## Edge Cases
 
 - Machine `PATH` is evaluated before User `PATH`; a machine-installed `mise.exe` silently wins over the WinGet link. Confirm with `Get-Command mise -All`.
-- `Fix` and `Rollback` keep `HKCU:\Environment\Path` as `REG_EXPAND_SZ` and preserve `%USERPROFILE%`-style tokens by reading with `DoNotExpandEnvironmentNames`; a third-party tool that rewrites the same value through `[Environment]::SetEnvironmentVariable(..., 'User')` demotes it to `REG_SZ` and expands those tokens.
+- `Fix` writes `HKCU:\Environment\Path` as `REG_EXPAND_SZ` and preserves `%USERPROFILE%`-style tokens by reading with `DoNotExpandEnvironmentNames`; `Rollback` restores the captured kind, so a value that was `REG_SZ` returns as `REG_SZ`. A third-party tool that rewrites the same value through `[Environment]::SetEnvironmentVariable(..., 'User')` demotes it to `REG_SZ` and expands those tokens.
+- The snapshot is written once, only when `Fix` actually changes the value and only if no earlier snapshot exists, so repeated `Fix` runs keep the pre-fix state; delete it only when it is known stale (for example after restoring a machine image), otherwise `Rollback` replays it.
 - WinGet `Links` is per-user. Another account, an SSH session authenticated as a different user, or a container does not inherit it.
 - `mise activate` in `$PROFILE` does not help non-interactive workers; profiles are not loaded. Add the launcher directory to the persisted `PATH` instead.
-- `Fix` and `Rollback` are single `& { ... }` blocks so a failing statement (including the `throw` when `mise.exe` is absent) halts the whole snippet under `-File`, `-Command -`, and interactive paste instead of running the remaining blank-line-delimited chunks.
+- `Fix` and `Rollback` are single `& { ... }` blocks so a failing statement (including the `throw` when `mise.exe` is absent or the snapshot is missing) halts the whole snippet under `-File`, `-Command -`, and interactive paste instead of running the remaining blank-line-delimited chunks.
 - WinGet repairs and in-place upgrades can delete `WinGet\Links\mise.exe`; see `winget-inplace-upgrade-corrupts-mise-shims`.
 - Locations not covered by the candidate list (custom `MISE_DATA_DIR`, alternate package roots) require adding the actual launcher directory manually.
