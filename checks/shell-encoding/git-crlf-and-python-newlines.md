@@ -245,7 +245,7 @@ with open("target.md", "w", encoding="utf-8", newline="\n") as handle:
 Path("target.md").write_bytes(content.encode("utf-8"))
 ```
 
-3. **Pin LF at the repository level** when the project has an LF-only CI gate. The broad rule must precede specific overrides (later `.gitattributes` lines win):
+3. **Pin LF at the repository level** when the project has an LF-only CI gate. The broad rule must precede specific overrides (later `.gitattributes` lines win). The snippet refuses to prepend the rule while a tracked `.gitattributes` already differs from `HEAD`, so `Rollback` only ever reverts the rule it added instead of your uncommitted rules:
 
 ```powershell
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
@@ -253,6 +253,11 @@ if ($LASTEXITCODE -eq 0 -and $repoRoot) {
     $attrs = Join-Path $repoRoot '.gitattributes'
     $body = if (Test-Path -LiteralPath $attrs) { [IO.File]::ReadAllText($attrs) } else { '' }
     if ($body -notmatch '(?m)^\*\s+text=auto\s+eol=lf\s*$') {
+        $drift = @(& git -C $repoRoot status --porcelain -- .gitattributes 2>$null |
+            Where-Object { $_ -notmatch '^\?\?' })
+        if ($drift.Count -gt 0) {
+            throw ".gitattributes already differs from HEAD ($($drift[0].Trim())); commit or stash it so Rollback restores the committed file instead of discarding your rules."
+        }
         $updated = '* text=auto eol=lf' + "`n" + $body
         [IO.File]::WriteAllText($attrs, $updated, [Text.UTF8Encoding]::new($false))
     }
@@ -318,7 +323,10 @@ $autoCrlf = if ($inRepo) { (& git -C $repoRoot config --get core.autocrlf 2>$nul
         throw 'Run this rollback inside the repository.'
     }
     $attrs = Join-Path $repoRoot '.gitattributes'
-    & git -C $repoRoot cat-file -e 'HEAD:.gitattributes' 2>$null
+    # Fix refuses to run while a tracked .gitattributes differs from HEAD, so only its own rule is reverted here.
+    # Do not edit .gitattributes between Fix and Rollback; the checkout below restores HEAD for that path.
+    # rev-parse --quiet keeps this silent for stderr-as-terminating-error sessions (PowerShell 5.1 with $ErrorActionPreference='Stop').
+    & git -C $repoRoot rev-parse --verify --quiet 'HEAD:.gitattributes' > $null
     if ($LASTEXITCODE -eq 0) {
         & git -C $repoRoot checkout HEAD -- .gitattributes
     } elseif (Test-Path -LiteralPath $attrs) {
@@ -345,7 +353,8 @@ $autoCrlf = if ($inRepo) { (& git -C $repoRoot config --get core.autocrlf 2>$nul
 - `open(..., newline="")` disables translation and keeps the exact newline bytes; binary mode (`"rb"`/`"wb"`) never translates.
 - `Path.read_text()` also translates CRLF to LF; a byte-preserving edit must use `read_bytes()`/`write_bytes()`.
 - The write-site scan balances each `open(...)`/`write_text(...)` call and inspects only that call expression; calls whose mode is not a string literal (`open(path, mode_var)`) and wrappers such as `codecs.open` are not classified and require manual review.
-- Rollback restores the committed `.gitattributes` when one exists; when `Fix` created the file from scratch, Rollback unstages it and deletes it only if no other rules remain.
+- `Fix` step 3 throws while a tracked `.gitattributes` already differs from `HEAD` (modified, staged, or partially staged), so its prepended rule is the only attribute change `Rollback` has to undo; commit or stash your rules, re-run `Fix`, and leave `.gitattributes` untouched until the rollback.
+- Rollback restores the committed `.gitattributes` when one exists; when `Fix` created the file from scratch, Rollback strips the rule, unstages the path, and deletes the file only if no other rules remain, so a pre-existing untracked file keeps its content.
 - `Fix` step 4 and `Rollback` are single `& { ... }` blocks so their `throw` guards halt the whole snippet under `-File`, `-Command -`, and interactive paste; unwrapped, the later blank-line-delimited chunks would still stage or revert files after the guard rejected the tree.
 - `git diff --check` with default `cr-at-eol` does not flag CRLF in newly added files; `git ls-files --eol` is authoritative.
 - `.editorconfig` and `dotnet format` can disagree with LF-only CI when the local checkout is CRLF; keep `.editorconfig` aligned to the same rules.
