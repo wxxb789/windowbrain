@@ -52,8 +52,12 @@ $splitPath = {
 $userEntries = @(& $splitPath ([Environment]::GetEnvironmentVariable('Path', 'User')))
 $machineEntries = @(& $splitPath ([Environment]::GetEnvironmentVariable('Path', 'Machine')))
 $processEntries = @(& $splitPath $env:PATH)
-$persistedLower = @(($userEntries + $machineEntries) | ForEach-Object { $_.ToLowerInvariant() })
-$processLower = @($processEntries | ForEach-Object { $_.ToLowerInvariant() })
+$expandEntry = {
+    param([string]$Entry)
+    ([Environment]::ExpandEnvironmentVariables($Entry)).Trim().TrimEnd('\').ToLowerInvariant()
+}
+$persistedLower = @(($userEntries + $machineEntries) | ForEach-Object { & $expandEntry $_ })
+$processLower = @($processEntries | ForEach-Object { & $expandEntry $_ })
 
 $resolved = @(Get-Command mise -All -ErrorAction SilentlyContinue |
     ForEach-Object { $_.Source } | Where-Object { $_ })
@@ -76,11 +80,11 @@ $status = if ($installed.Count -eq 0 -and $resolved.Count -eq 0) {
     InstalledOnDisk          = $installed
     PersistedPathHasLauncher = $persistedHasLauncher
     ProcessPathHasLauncher   = $processHasLauncher
-    UserPathHasWinGetLinks   = @($userEntries | Where-Object { $_.Trim().TrimEnd('\') -eq $winGetLinks }).Count -gt 0
+    UserPathHasWinGetLinks   = @($userEntries | Where-Object { ([Environment]::ExpandEnvironmentVariables($_)).Trim().TrimEnd('\') -eq $winGetLinks }).Count -gt 0
 }
 ```
 
-- **PASS**: `Status -eq 'PASS'` (`mise` resolves AND the directory of the resolved launcher is present in User or Machine `PATH`, so future non-login children can resolve it).
+- **PASS**: `Status -eq 'PASS'` (`mise` resolves AND the directory of the resolved launcher is present in User or Machine `PATH` after expanding `%USERPROFILE%`-style tokens, so future non-login children can resolve it).
 - **FAIL**: `Status -eq 'FAIL'` (`mise.exe` exists on disk but `Get-Command mise` fails, or it resolves only through a `PATH` entry that is not persisted in User/Machine `PATH`).
 - **SKIP**: `Status -eq 'SKIP'` (no `mise.exe` in the inspected install roots and no `mise` command).
 
@@ -173,7 +177,7 @@ $miseExe = (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links\mise.exe')
 $mise = Get-Command mise -ErrorAction SilentlyContinue
 $sourceDir = if ($mise) { (Split-Path -Parent $mise.Source).TrimEnd('\') } else { $null }
 $persisted = @((([Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')) -split ';') |
-    Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\').ToLowerInvariant() })
+    Where-Object { $_ } | ForEach-Object { ([Environment]::ExpandEnvironmentVariables($_)).TrimEnd('\').ToLowerInvariant() })
 $versionExit = $null
 $version = $null
 if ($mise) {
@@ -234,7 +238,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wPa
 ## Edge Cases
 
 - Machine `PATH` is evaluated before User `PATH`; a machine-installed `mise.exe` silently wins over the WinGet link. Confirm with `Get-Command mise -All`.
-- `Fix` writes `HKCU:\Environment\Path` as `REG_EXPAND_SZ` and preserves `%USERPROFILE%`-style tokens by reading with `DoNotExpandEnvironmentNames`; `Rollback` restores the captured kind, so a value that was `REG_SZ` returns as `REG_SZ`. A third-party tool that rewrites the same value through `[Environment]::SetEnvironmentVariable(..., 'User')` demotes it to `REG_SZ` and expands those tokens.
+- `Fix` writes `HKCU:\Environment\Path` as `REG_EXPAND_SZ` and preserves `%USERPROFILE%`-style tokens by reading with `DoNotExpandEnvironmentNames`; `Detect` and `Verify` expand those tokens before comparing an entry with the resolved launcher directory, so a tokenized `%LOCALAPPDATA%\Microsoft\WinGet\Links` entry is recognised. `Rollback` restores the captured kind, so a value that was `REG_SZ` returns as `REG_SZ`. A third-party tool that rewrites the same value through `[Environment]::SetEnvironmentVariable(..., 'User')` demotes it to `REG_SZ` and expands those tokens.
 - The snapshot is written once, only when `Fix` actually changes the value and only if no earlier snapshot exists, so repeated `Fix` runs keep the pre-fix state; delete it only when it is known stale (for example after restoring a machine image), otherwise `Rollback` replays it.
 - WinGet `Links` is per-user. Another account, an SSH session authenticated as a different user, or a container does not inherit it.
 - `mise activate` in `$PROFILE` does not help non-interactive workers; profiles are not loaded. Add the launcher directory to the persisted `PATH` instead.
