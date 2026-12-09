@@ -82,7 +82,7 @@ $bashSources = @(Get-Command bash -All -ErrorAction SilentlyContinue | ForEach-O
    - Bash to PowerShell: `pwsh -NoProfile -File script.ps1 <args>`; never `pwsh -Command "..."`.
    - PowerShell to `cmd.exe`: avoid it; invoke the real `.exe` from PowerShell with an argv array.
 
-```text
+```powershell
 [IO.File]::WriteAllText($bodyPath, $body, [Text.UTF8Encoding]::new($false))
 gh pr create --title 'fix: quoting' --body-file $bodyPath
 git commit -F $messagePath
@@ -100,7 +100,7 @@ printf '%s\n' "$1"
 
 3. **Use stdin for `git commit` messages** so newlines and apostrophes never pass through a shell parser:
 
-```text
+```powershell
 @'
 subject line with 'apostrophes'
 
@@ -160,3 +160,4 @@ No persistent system state is modified. Revert script edits with `git checkout -
 - Bash `!` history expansion applies only to interactive shells; `set +H` disables it in scripts.
 - `pwsh` to `.cmd` wrappers truncates at newlines and splits `&`; use `--*-file` (see `pwsh-cmd-wrapper-arg-mangling`).
 - Untrusted arguments that reach `.cmd`/`.bat` wrappers are a command-injection surface, not only a quoting bug (see `windows-cmd-shim-batbadbut-injection`).
+- The `Detect` scan covers tracked `*.ps1`, `*.psm1`, `*.cmd`, and `*.bat` files only; cross-shell invocations embedded in `.py`, `.ts`, `.js`, or `.sh` wrappers are outside the static scan.

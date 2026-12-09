@@ -38,12 +38,20 @@ if ($hasGit) {
 }
 $inRepo = [bool]$repoRoot
 
-$autoCrlf = if (-not $hasGit) { 'NO_GIT' }
-    elseif ($inRepo) { (& git -C $repoRoot config --get core.autocrlf 2>$null) }
-    else { (& git config --global --get core.autocrlf 2>$null) }
-$safeCrlf = if (-not $hasGit) { 'NO_GIT' }
-    elseif ($inRepo) { (& git -C $repoRoot config --get core.safecrlf 2>$null) }
-    else { (& git config --global --get core.safecrlf 2>$null) }
+$autoCrlf = if (-not $hasGit) {
+    'NO_GIT'
+} elseif ($inRepo) {
+    (& git -C $repoRoot config --get core.autocrlf 2>$null)
+} else {
+    (& git config --global --get core.autocrlf 2>$null)
+}
+$safeCrlf = if (-not $hasGit) {
+    'NO_GIT'
+} elseif ($inRepo) {
+    (& git -C $repoRoot config --get core.safecrlf 2>$null)
+} else {
+    (& git config --global --get core.safecrlf 2>$null)
+}
 
 $eol = if ($inRepo) { @(& git -C $repoRoot ls-files --eol 2>$null) } else { @() }
 $indexBad = @($eol | Where-Object {
@@ -56,19 +64,147 @@ $worktreeBad = @($eol | Where-Object {
 $pyFiles = if ($inRepo) {
     @(& git -C $repoRoot ls-files '*.py' | ForEach-Object { Join-Path $repoRoot $_ } | Where-Object { Test-Path $_ })
 } else { @() }
-$writeSites = @($pyFiles | ForEach-Object { Select-String -LiteralPath $_ -Pattern 'write_text\(|open\([^)]*["'']w' })
-$needsNewline = {
-    param([string]$Path, [int]$LineNumber)
-    $lines = [IO.File]::ReadAllLines($Path)
-    $end = [Math]::Min($lines.Count - 1, $LineNumber + 9)
-    $window = $lines[($LineNumber - 1)..$end] -join "`n"
-    ($window -notmatch 'newline\s*=') -and ($window -notmatch '["''](?:wb|rb)["'']')
-}
-$unsafeWrites = @($writeSites | Where-Object { & $needsNewline $_.Path $_.LineNumber } | Select-Object -First 20 Path, LineNumber, Line)
 
-$status = if (-not $hasGit) { 'SKIP' }
-    elseif ($autoCrlf -eq 'true' -or $indexBad.Count -gt 0 -or $unsafeWrites.Count -gt 0) { 'FAIL' }
-    else { 'PASS' }
+# Blank string literals and comments in place so parentheses can be balanced on the masked text.
+$maskLiterals = {
+    param([string]$Text)
+    $chars = $Text.ToCharArray()
+    $i = 0
+    while ($i -lt $chars.Length) {
+        if ($chars[$i] -eq [char]'#') {
+            while ($i -lt $chars.Length -and $chars[$i] -ne [char]"`n") { $chars[$i] = ' '; $i++ }
+            continue
+        }
+        if ($chars[$i] -eq [char]"'" -or $chars[$i] -eq [char]'"') {
+            $delimiter = $chars[$i]
+            $width = 1
+            if ($i + 2 -lt $chars.Length -and $chars[$i + 1] -eq $delimiter -and $chars[$i + 2] -eq $delimiter) { $width = 3 }
+            for ($k = 0; $k -lt $width; $k++) { $chars[$i + $k] = ' ' }
+            $i += $width
+            while ($i -lt $chars.Length) {
+                if ($chars[$i] -eq [char]'\') {
+                    $chars[$i] = ' '
+                    if ($i + 1 -lt $chars.Length) {
+                        if ($chars[$i + 1] -ne [char]"`n") { $chars[$i + 1] = ' ' }
+                        $i += 2
+                    } else { $i++ }
+                    continue
+                }
+                if ($chars[$i] -eq $delimiter) {
+                    $closing = 1
+                    if ($width -eq 3 -and $i + 2 -lt $chars.Length -and $chars[$i + 1] -eq $delimiter -and $chars[$i + 2] -eq $delimiter) { $closing = 3 }
+                    if ($width -eq 1 -or $closing -eq 3) {
+                        for ($k = 0; $k -lt $closing; $k++) { $chars[$i + $k] = ' ' }
+                        $i += $closing
+                        break
+                    }
+                }
+                if ($chars[$i] -ne [char]"`n" -and $chars[$i] -ne [char]"`r") { $chars[$i] = ' ' }
+                $i++
+            }
+            continue
+        }
+        $i++
+    }
+    -join $chars
+}
+
+$findUnsafeWrites = {
+    param([string]$Path)
+    $text = [IO.File]::ReadAllText($Path)
+    $masked = & $maskLiterals $text
+    $lines = $text -split "`r?`n"
+    foreach ($match in [regex]::Matches($masked, '(?<![\w.])open\s*\(|\.write_text\s*\(')) {
+        $openIndex = $masked.IndexOf('(', $match.Index)
+        $depth = 1
+        $closeIndex = -1
+        for ($i = $openIndex + 1; $i -lt $masked.Length; $i++) {
+            if ($masked[$i] -eq [char]'(') {
+                $depth++
+            } elseif ($masked[$i] -eq [char]')') {
+                $depth--
+                if ($depth -eq 0) { $closeIndex = $i; break }
+            }
+        }
+        if ($closeIndex -lt 0) { continue }
+
+        $bodyMasked = $masked.Substring($openIndex + 1, $closeIndex - $openIndex - 1)
+        $bodyRaw = $text.Substring($openIndex + 1, $closeIndex - $openIndex - 1)
+        $starts = New-Object 'System.Collections.Generic.List[int]'
+        $starts.Add(0)
+        $depth = 0
+        for ($i = 0; $i -lt $bodyMasked.Length; $i++) {
+            $char = $bodyMasked[$i]
+            if ($char -eq [char]'(' -or $char -eq [char]'[' -or $char -eq [char]'{') {
+                $depth++
+            } elseif ($char -eq [char]')' -or $char -eq [char]']' -or $char -eq [char]'}') {
+                $depth--
+            } elseif ($char -eq [char]',' -and $depth -eq 0) {
+                $starts.Add($i + 1)
+            }
+        }
+        $arguments = @()
+        for ($index = 0; $index -lt $starts.Count; $index++) {
+            $start = $starts[$index]
+            $end = if ($index + 1 -lt $starts.Count) { $starts[$index + 1] - 1 } else { $bodyRaw.Length }
+            $arguments += $bodyRaw.Substring($start, $end - $start).Trim()
+        }
+
+        $keyword = @{}
+        $positional = @()
+        foreach ($argument in $arguments) {
+            $assignment = [regex]::Match($argument, '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)')
+            if ($assignment.Success) {
+                $keyword[$assignment.Groups[1].Value] = $argument.Substring($assignment.Length).Trim()
+            } elseif ($argument) {
+                $positional += $argument
+            }
+        }
+
+        $unsafe = $false
+        if ($match.Value -like '.write_text*') {
+            if (-not $keyword.ContainsKey('newline') -and $positional.Count -lt 4) {
+                $unsafe = $true
+            } elseif ($keyword.ContainsKey('newline') -and $keyword['newline'] -match '^(?i)None$') {
+                $unsafe = $true
+            }
+        } else {
+            $mode = $keyword['mode']
+            if (-not $mode -and $positional.Count -ge 2) { $mode = $positional[1] }
+            if ($mode) {
+                $literal = [regex]::Match($mode, '^\s*[''""]([^''""]*)[''""]\s*$')
+                if ($literal.Success) {
+                    $modeText = $literal.Groups[1].Value
+                    if ($modeText -match '[wax+]' -and $modeText -notmatch '[bB]') {
+                        if (-not $keyword.ContainsKey('newline')) {
+                            $unsafe = $true
+                        } elseif ($keyword['newline'] -match '^(?i)None$') {
+                            $unsafe = $true
+                        }
+                    }
+                }
+            }
+        }
+        if ($unsafe) {
+            $lineNumber = ([regex]::Matches($text.Substring(0, $match.Index), [char]"`n")).Count + 1
+            [PSCustomObject]@{
+                Path       = $Path
+                LineNumber = $lineNumber
+                Line       = $lines[$lineNumber - 1]
+            }
+        }
+    }
+}
+
+$unsafeWrites = @($pyFiles | ForEach-Object { & $findUnsafeWrites $_ } | Select-Object -First 20 Path, LineNumber, Line)
+
+$status = if (-not $hasGit) {
+    'SKIP'
+} elseif ($autoCrlf -eq 'true' -or $indexBad.Count -gt 0 -or $unsafeWrites.Count -gt 0) {
+    'FAIL'
+} else {
+    'PASS'
+}
 
 [PSCustomObject]@{
     Status                  = $status
@@ -84,7 +220,7 @@ $status = if (-not $hasGit) { 'SKIP' }
 }
 ```
 
-- **PASS**: `Status -eq 'PASS'` (`Git_CoreAutoCrlf` is unset, `input`, or `false`; no `i/crlf` or `i/mixed` index entries outside explicit `eol=crlf` attributes; no Python text write whose call site lacks `newline=`).
+- **PASS**: `Status -eq 'PASS'` (`Git_CoreAutoCrlf` is unset, `input`, or `false`; no `i/crlf` or `i/mixed` index entries outside explicit `eol=crlf` attributes; no Python text write whose call expression lacks an explicit `newline=`).
 - **FAIL**: `Status -eq 'FAIL'` (`Git_CoreAutoCrlf -eq 'true'`, or unexpected `i/crlf`/`i/mixed` index entries, or unsafe Python write sites).
 - **SKIP**: `Status -eq 'SKIP'` (`git` is not installed).
 
@@ -126,10 +262,19 @@ if ($LASTEXITCODE -eq 0 -and $repoRoot) {
 
 Add binary and Windows-script exceptions below the root rule as needed, for example `*.cmd text eol=crlf`, `*.bat text eol=crlf`, and `*.png binary`.
 
-4. **Normalize already-corrupted files and re-stage**:
+4. **Normalize already-corrupted files and re-stage** (refuses a working tree with any change other than `.gitattributes`, because `git add --renormalize .` stages every modified tracked file; commit or stash unrelated work, or scope the command with `git add --renormalize -- <paths>`):
 
 ```powershell
-git add --renormalize .
+$repoRoot = (& git rev-parse --show-toplevel 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
+    throw 'Run this inside the repository.'
+}
+$unrelated = @(& git -C $repoRoot status --porcelain 2>$null |
+    Where-Object { ($_.Substring(3).Trim('"')) -ne '.gitattributes' })
+if ($unrelated.Count -gt 0) {
+    throw "Working tree has $($unrelated.Count) unrelated change(s); commit or stash them, or scope the renormalize: git add --renormalize -- <paths>"
+}
+& git -C $repoRoot add --renormalize .
 ```
 
 5. **Verify the exact touched files before committing**:
@@ -165,9 +310,23 @@ $autoCrlf = if ($inRepo) { (& git -C $repoRoot config --get core.autocrlf 2>$nul
 git config --global core.autocrlf true
 
 # Remove a root rule added by this check (keep any pre-existing specific rules)
-$attrs = Join-Path (& git rev-parse --show-toplevel) '.gitattributes'
-$body = [IO.File]::ReadAllText($attrs)
-[IO.File]::WriteAllText($attrs, ($body -replace '(?m)^\* text=auto eol=lf\r?\n', ''), [Text.UTF8Encoding]::new($false))
+$repoRoot = (& git rev-parse --show-toplevel 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $repoRoot) {
+    throw 'Run this rollback inside the repository.'
+}
+$attrs = Join-Path $repoRoot '.gitattributes'
+& git -C $repoRoot cat-file -e 'HEAD:.gitattributes' 2>$null
+if ($LASTEXITCODE -eq 0) {
+    & git -C $repoRoot checkout HEAD -- .gitattributes
+} elseif (Test-Path -LiteralPath $attrs) {
+    $body = [IO.File]::ReadAllText($attrs)
+    $stripped = $body -replace '(?m)^\* text=auto eol=lf\r?\n', ''
+    [IO.File]::WriteAllText($attrs, $stripped, [Text.UTF8Encoding]::new($false))
+    & git -C $repoRoot rm --cached --quiet --force -- .gitattributes 2>$null
+    if (-not $stripped.Trim()) {
+        Remove-Item -LiteralPath $attrs -Force
+    }
+}
 
 # Revert file rewrites
 $touchedPaths = @('<path-1>', '<path-2>')
@@ -181,7 +340,8 @@ git checkout -- $touchedPaths
 - `.gitattributes` last-match-wins: put `* text=auto eol=lf` before `*.cmd text eol=crlf`-style exceptions.
 - `open(..., newline="")` disables translation and keeps the exact newline bytes; binary mode (`"rb"`/`"wb"`) never translates.
 - `Path.read_text()` also translates CRLF to LF; a byte-preserving edit must use `read_bytes()`/`write_bytes()`.
-- The write-site scan inspects the call line plus the next 10 lines for `newline=`; options placed farther away require manual review.
+- The write-site scan balances each `open(...)`/`write_text(...)` call and inspects only that call expression; calls whose mode is not a string literal (`open(path, mode_var)`) and wrappers such as `codecs.open` are not classified and require manual review.
+- Rollback restores the committed `.gitattributes` when one exists; when `Fix` created the file from scratch, Rollback unstages it and deletes it only if no other rules remain.
 - `git diff --check` with default `cr-at-eol` does not flag CRLF in newly added files; `git ls-files --eol` is authoritative.
 - `.editorconfig` and `dotnet format` can disagree with LF-only CI when the local checkout is CRLF; keep `.editorconfig` aligned to the same rules.
 - Repositories without a `.gitattributes` are not automatically defective; only add the root rule when the project actually enforces LF in CI.

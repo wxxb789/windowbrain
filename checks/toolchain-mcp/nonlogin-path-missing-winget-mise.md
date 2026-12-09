@@ -62,9 +62,13 @@ $persistedHasLauncher = @($resolvedDirs | Where-Object { $persistedLower -contai
 $processHasLauncher = @($resolvedDirs | Where-Object { $processLower -contains $_.ToLowerInvariant() }).Count -gt 0
 $winGetLinks = (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Links').TrimEnd('\')
 
-$status = if ($installed.Count -eq 0 -and $resolved.Count -eq 0) { 'SKIP' }
-    elseif ($resolved.Count -eq 0 -or -not $persistedHasLauncher) { 'FAIL' }
-    else { 'PASS' }
+$status = if ($installed.Count -eq 0 -and $resolved.Count -eq 0) {
+    'SKIP'
+} elseif ($resolved.Count -eq 0 -or -not $persistedHasLauncher) {
+    'FAIL'
+} else {
+    'PASS'
+}
 
 [PSCustomObject]@{
     Status                   = $status
@@ -72,7 +76,7 @@ $status = if ($installed.Count -eq 0 -and $resolved.Count -eq 0) { 'SKIP' }
     InstalledOnDisk          = $installed
     PersistedPathHasLauncher = $persistedHasLauncher
     ProcessPathHasLauncher   = $processHasLauncher
-    UserPathHasWinGetLinks   = @($userEntries | Where-Object { $_.TrimEnd('\') -eq $winGetLinks }).Count -gt 0
+    UserPathHasWinGetLinks   = @($userEntries | Where-Object { $_.Trim().TrimEnd('\') -eq $winGetLinks }).Count -gt 0
 }
 ```
 
@@ -82,7 +86,7 @@ $status = if ($installed.Count -eq 0 -and $resolved.Count -eq 0) { 'SKIP' }
 
 ## Fix
 
-1. **Persist the launcher directory in User `PATH`** (idempotent; deduplicates the entry and prepends it so the WinGet link wins over stale duplicates):
+1. **Persist the launcher directory in User `PATH` through the registry** (idempotent; deduplicates the entry and moves it to the front so the WinGet link wins over stale duplicates). The snippet reads the raw value with `DoNotExpandEnvironmentNames` and writes it back as `RegistryValueKind.ExpandString`, so existing `%USERPROFILE%`-style tokens and the `REG_EXPAND_SZ` type survive; it then broadcasts `WM_SETTINGCHANGE` so Explorer and newly spawned shells re-read the environment:
 
 ```powershell
 $miseExe = (Get-Command mise -ErrorAction SilentlyContinue).Source
@@ -106,11 +110,35 @@ if (-not $miseExe) {
 }
 
 $launcherDir = (Split-Path -Parent $miseExe).TrimEnd('\')
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-$userParts = @($userPath -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $launcherDir })
-[Environment]::SetEnvironmentVariable('Path', (@($launcherDir) + $userParts) -join ';', 'User')
+$isLauncher = {
+    param([string]$Entry)
+    ([Environment]::ExpandEnvironmentVariables($Entry)).Trim().TrimEnd('\') -ieq $launcherDir
+}
+$environment = Get-Item -LiteralPath 'HKCU:\Environment' -ErrorAction SilentlyContinue
+$rawUserPath = if ($environment) {
+    [string]$environment.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+} else { '' }
+$rawParts = @($rawUserPath -split ';' | Where-Object { $_.Trim() })
+$existing = @($rawParts | Where-Object { & $isLauncher $_ })
+$kept = @($rawParts | Where-Object { -not (& $isLauncher $_) })
+$lead = if ($existing.Count -gt 0) { $existing[0] } else { $launcherDir }
+[Microsoft.Win32.Registry]::SetValue(
+    'HKEY_CURRENT_USER\Environment',
+    'Path',
+    ((@($lead) + $kept) -join ';'),
+    [Microsoft.Win32.RegistryValueKind]::ExpandString
+)
 
-$env:PATH = (@($launcherDir) + @($env:PATH -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $launcherDir })) -join ';'
+if (-not ('Wb.EnvironmentBroadcast' -as [type])) {
+    Add-Type -Namespace Wb -Name EnvironmentBroadcast -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, string lParam, uint flags, uint timeout, out IntPtr result);
+'@
+}
+$broadcastResult = [IntPtr]::Zero
+[void][Wb.EnvironmentBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [IntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$broadcastResult)
+
+$env:PATH = (@($launcherDir) + @($env:PATH -split ';' | Where-Object { $_.Trim() -and -not (& $isLauncher $_) })) -join ';'
 ```
 
 2. **Restart the parent that holds the stale snapshot**: agent daemons, scheduled tasks, SSH sessions, and service hosts must be restarted (or re-logged-in) before their children see the new `PATH`. Services running as `SYSTEM` cannot see a User `PATH` entry; for those, invoke `mise.exe` by absolute path or install it machine-wide.
@@ -149,9 +177,33 @@ if ($mise) {
 
 ```powershell
 $launcherDir = '<LAUNCHER_DIR>'
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-$kept = @($userPath -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $launcherDir })
-[Environment]::SetEnvironmentVariable('Path', ($kept -join ';'), 'User')
+$isLauncher = {
+    param([string]$Entry)
+    ([Environment]::ExpandEnvironmentVariables($Entry)).Trim().TrimEnd('\') -ieq $launcherDir
+}
+$environment = Get-Item -LiteralPath 'HKCU:\Environment' -ErrorAction SilentlyContinue
+$rawUserPath = if ($environment) {
+    [string]$environment.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+} else { '' }
+$newRaw = @($rawUserPath -split ';' | Where-Object { $_.Trim() -and -not (& $isLauncher $_) }) -join ';'
+if ($newRaw) {
+    [Microsoft.Win32.Registry]::SetValue('HKEY_CURRENT_USER\Environment', 'Path', $newRaw, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+} else {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+    if ($key) {
+        $key.DeleteValue('Path', $false)
+        $key.Close()
+    }
+}
+
+if (-not ('Wb.EnvironmentBroadcast' -as [type])) {
+    Add-Type -Namespace Wb -Name EnvironmentBroadcast -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint msg, IntPtr wParam, string lParam, uint flags, uint timeout, out IntPtr result);
+'@
+}
+$broadcastResult = [IntPtr]::Zero
+[void][Wb.EnvironmentBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [IntPtr]::Zero, 'Environment', 0x0002, 5000, [ref]$broadcastResult)
 ```
 
 - Re-run `Detect (Read-Only)` and confirm the launcher directory is no longer reported.
@@ -159,7 +211,7 @@ $kept = @($userPath -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -ne $lau
 ## Edge Cases
 
 - Machine `PATH` is evaluated before User `PATH`; a machine-installed `mise.exe` silently wins over the WinGet link. Confirm with `Get-Command mise -All`.
-- `[Environment]::SetEnvironmentVariable(..., 'User')` writes `HKCU:\Environment\Path` as `REG_SZ`. If the existing value contains `%USERPROFILE%`-style tokens and is `REG_EXPAND_SZ`, export `reg query HKCU\Environment /v Path` before the fix and re-create those tokens with `reg add ... /t REG_EXPAND_SZ` if they stop expanding.
+- `Fix` and `Rollback` keep `HKCU:\Environment\Path` as `REG_EXPAND_SZ` and preserve `%USERPROFILE%`-style tokens by reading with `DoNotExpandEnvironmentNames`; a third-party tool that rewrites the same value through `[Environment]::SetEnvironmentVariable(..., 'User')` demotes it to `REG_SZ` and expands those tokens.
 - WinGet `Links` is per-user. Another account, an SSH session authenticated as a different user, or a container does not inherit it.
 - `mise activate` in `$PROFILE` does not help non-interactive workers; profiles are not loaded. Add the launcher directory to the persisted `PATH` instead.
 - WinGet repairs and in-place upgrades can delete `WinGet\Links\mise.exe`; see `winget-inplace-upgrade-corrupts-mise-shims`.
