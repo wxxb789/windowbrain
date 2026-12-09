@@ -44,7 +44,7 @@ read https://github.com/wxxb789/windowbrain and diagnose this error on my Window
 | WSL2 Interop | `checks/wsl-interop/` | `wsl.exe` quoting traps, `/mnt/c` I/O latency, proxy/localhost forwarding |
 | Toolchain & MCP | `checks/toolchain-mcp/` | `npx`/`uvx` shims, cross-shell `PATH` drift, UAC boundaries, corporate CA/SSL |
 
-45 checks across 6 categories today. The machine-readable registry lives in [`checks/INDEX.md`](checks/INDEX.md).
+48 checks across 6 categories today. The machine-readable registry lives in [`checks/INDEX.md`](checks/INDEX.md).
 
 ## Repository Structure
 

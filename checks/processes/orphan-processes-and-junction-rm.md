@@ -27,6 +27,8 @@ Deleting old worktrees, temp directories, or `node_modules` frequently fails on 
 Safety hazard when hunting stale processes:
 - **Resolve tool junctions before killing**: Version managers (`mise`, `scoop`) use a `latest` / `current` directory junction pointing to a versioned folder (e.g., `installs\tool\latest -> installs\tool\1.2.3`). A process running from a versioned path may be the active tool, not a stale orphan.
 
+For the POSIX-vs-Windows `unlink`/`rename` errno mapping (`ERROR_ACCESS_DENIED` -> `EPERM`), `git worktree remove` handle locks, and bounded retry patterns for Node `fs.rm`/`fs.rename`, see `windows-eperm-handle-lock-worktree-rename`.
+
 ## Detect (Read-Only)
 
 Given a locked target directory `<TARGET_DIR>` (or scanning for common orphaned dev servers):
