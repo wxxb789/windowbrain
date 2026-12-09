@@ -339,9 +339,9 @@ $autoCrlf = if ($inRepo) { (& git -C $repoRoot config --get core.autocrlf 2>$nul
         }
     }
 
-    # Revert file rewrites
+    # Revert file rewrites from HEAD, not from the index: git add --renormalize staged the LF blobs there.
     $touchedPaths = @('<path-1>', '<path-2>')
-    git checkout -- $touchedPaths
+    git checkout HEAD -- $touchedPaths
 }
 ```
 
@@ -355,6 +355,7 @@ $autoCrlf = if ($inRepo) { (& git -C $repoRoot config --get core.autocrlf 2>$nul
 - The write-site scan balances each `open(...)`/`write_text(...)` call and inspects only that call expression; calls whose mode is not a string literal (`open(path, mode_var)`) and wrappers such as `codecs.open` are not classified and require manual review.
 - `Fix` step 3 throws while a tracked `.gitattributes` already differs from `HEAD` (modified, staged, or partially staged), so its prepended rule is the only attribute change `Rollback` has to undo; commit or stash your rules, re-run `Fix`, and leave `.gitattributes` untouched until the rollback.
 - Rollback restores the committed `.gitattributes` when one exists; when `Fix` created the file from scratch, Rollback strips the rule, unstages the path, and deletes the file only if no other rules remain, so a pre-existing untracked file keeps its content.
+- Rollback restores renormalized paths with `git checkout HEAD -- <paths>`, which resets index and working tree together; a plain `git checkout -- <paths>` takes the version from the index, which is exactly the LF blob `git add --renormalize` staged, so the normalization would survive as a staged change. `HEAD` is the pre-fix state only because step 4 refuses a tree whose files already differ from it, and only until someone commits the renormalization.
 - `Fix` step 4 and `Rollback` are single `& { ... }` blocks so their `throw` guards halt the whole snippet under `-File`, `-Command -`, and interactive paste; unwrapped, the later blank-line-delimited chunks would still stage or revert files after the guard rejected the tree.
 - `git diff --check` with default `cr-at-eol` does not flag CRLF in newly added files; `git ls-files --eol` is authoritative.
 - `.editorconfig` and `dotnet format` can disagree with LF-only CI when the local checkout is CRLF; keep `.editorconfig` aligned to the same rules.
