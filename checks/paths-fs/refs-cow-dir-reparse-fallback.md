@@ -7,7 +7,7 @@ shell: powershell
 reversible: true
 applies_to: Windows 10/11 (ReFS / Dev Drive with Git worktrees or CoW clone tools)
 symptoms:
-  - worktree clone fell back to plain checkout: Access is denied. (os error 5)
+  - "worktree clone fell back to plain checkout: Access is denied. (os error 5)"
   - Slow (30s-2min) worktree creation on ReFS Dev Drive despite CoW support
   - Block-clone fails on repos with pnpm node_modules, workspace junctions, or git submodules containing directory symlinks
 ---

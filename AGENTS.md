@@ -5,7 +5,7 @@ Maintenance contract for AI agents editing the `windowbrain` repository.
 ## Repo Contract
 
 - Pure Markdown, prompt-first repository. Do not add runtime code, build tooling, or package manifests unless explicitly requested.
-  - Exception: stdlib-only repository validation tooling under `scripts/` (see Validation Tooling below).
+  - Exception: repository validation tooling under `scripts/` (see Validation Tooling below).
 - Target audience split:
   - `README.md` and `README.zh-CN.md`: human + AI agent entrypoints.
   - All other `.md` files (`GUIDE.md`, `AGENTS.md`, `checks/**`, `templates/**`): strictly AI-agent-facing (`en-US`). Optimize for unambiguous execution, exact commands, and deterministic pass/fail predicates. Omit human prose padding.
@@ -21,8 +21,8 @@ Maintenance contract for AI agents editing the `windowbrain` repository.
 
 `scripts/` and `.github/workflows/` are repository maintenance only; consumers never execute them.
 
-- `python3 scripts/validate-index.py` — validates INDEX parity, check frontmatter, relative Markdown links, and check-count claims.
-- `python3 -m unittest discover -s scripts -p 'test_*.py'` — validator regression tests.
+- `uv run --script scripts/validate-index.py` — validates INDEX parity, check frontmatter, relative Markdown links, and check-count claims; provisions the PEP 723 dependencies (`pyyaml>=6`, `markdown-it-py>=3`).
+- `uv run --with pyyaml --with markdown-it-py python3 -m unittest discover -s scripts -p 'test_*.py'` — validator regression tests.
 
 Run both before committing any check or `checks/INDEX.md` change. CI runs the same commands on push to `main` and on pull requests.
 

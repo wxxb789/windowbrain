@@ -54,7 +54,7 @@ windowbrain/
 ├── README.zh-CN.md           # 中文入口（人类 + AI Agent）
 ├── GUIDE.md                  # 主执行协议（纯面向 AI Agent，en-US）
 ├── AGENTS.md                 # 仓库维护与脱敏规范（纯面向 AI Agent，en-US）
-├── scripts/                  # 仓库开发用校验脚本与测试（仅标准库，非消费者运行时）
+├── scripts/                  # 仓库开发用校验脚本与测试（PEP 723 依赖，非消费者运行时）
 ├── .github/workflows/ci.yml  # CI：校验脚本 + 单元测试
 ├── templates/
 │   └── CHECK_TEMPLATE.md     # 新增 Check 的标准模板

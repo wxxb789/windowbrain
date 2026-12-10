@@ -54,7 +54,7 @@ windowbrain/
 ├── README.zh-CN.md           # Human + AI entrypoint (ZH)
 ├── GUIDE.md                  # Master execution protocol (AI-agent-facing)
 ├── AGENTS.md                 # Repo authoring & sanitization rules (AI-agent-facing)
-├── scripts/                  # Repo-dev validator + tests (stdlib-only, not consumer runtime)
+├── scripts/                  # Repo-dev validator + tests (PEP 723 deps, not consumer runtime)
 ├── .github/workflows/ci.yml  # CI: validator + unit tests
 ├── templates/
 │   └── CHECK_TEMPLATE.md     # Standard schema for adding a check
