@@ -1,7 +1,7 @@
 """Regression tests for scripts/validate-index.py.
 
 Run with:
-    python3 -m unittest discover -s scripts -p 'test_*.py'
+    uv run --with "pyyaml>=6" --with "markdown-it-py>=3" python3 -m unittest discover -s scripts -p 'test_*.py'
 """
 
 from __future__ import annotations
@@ -208,7 +208,53 @@ class MutationTests(FixtureTestCase):
     def test_unterminated_quoted_frontmatter_fails(self) -> None:
         check = "checks/shell-encoding/utf8-console.md"
         self._replace(check, "applies_to: Windows 10/11", 'applies_to: "Windows 10/11')
-        self._assert_message("unterminated quoted value for key 'applies_to'")
+        self._assert_message("invalid frontmatter YAML")
+
+    def test_unquoted_colon_in_frontmatter_value_reports_yaml_line(self) -> None:
+        check = "checks/shell-encoding/utf8-console.md"
+        self._replace(check, "applies_to: Windows 10/11", "applies_to: Windows: 10/11")
+        self._assert_message(
+            "checks/shell-encoding/utf8-console.md:8: invalid frontmatter YAML:"
+        )
+
+    def test_multiline_frontmatter_scalar_is_valid(self) -> None:
+        check = "checks/shell-encoding/utf8-console.md"
+        self._replace(
+            check,
+            "applies_to: Windows 10/11",
+            "applies_to: >-\n  Windows 10/11",
+        )
+        self.assertEqual([], self._messages())
+
+    def test_quoted_frontmatter_values_are_valid(self) -> None:
+        check = "checks/shell-encoding/utf8-console.md"
+        self._replace(check, "id: utf8-console", 'id: "utf8-console"')
+        self._replace(
+            check, "applies_to: Windows 10/11", 'applies_to: "Windows 10/11"'
+        )
+        self.assertEqual([], self._messages())
+
+    def test_duplicate_frontmatter_key_reports_second_line(self) -> None:
+        check = "checks/shell-encoding/utf8-console.md"
+        self._replace(check, "severity: high\n", "severity: high\nseverity: low\n")
+        self._assert_message(
+            "checks/shell-encoding/utf8-console.md:5: duplicate frontmatter key 'severity'"
+        )
+
+    def test_frontmatter_link_like_text_is_not_validated(self) -> None:
+        check = "checks/shell-encoding/utf8-console.md"
+        self._replace(
+            check,
+            "  - symptom two",
+            '  - "see [missing](nope-frontmatter.md)"',
+        )
+        self.assertEqual([], self._messages())
+
+    def test_bom_before_frontmatter_reports_clear_diagnostic(self) -> None:
+        check = self.root / "checks/shell-encoding/utf8-console.md"
+        text = check.read_text(encoding="utf-8")
+        check.write_text("\ufeff" + text, encoding="utf-8", newline="\n")
+        self._assert_message("must not start with a UTF-8 BOM")
 
     def test_index_field_mismatch_fails(self) -> None:
         self._replace(
@@ -307,8 +353,79 @@ class MutationTests(FixtureTestCase):
         )
         self.assertEqual([], self._messages())
 
+    def test_indented_fence_inside_fence_does_not_close_it(self) -> None:
+        self._append(
+            "GUIDE.md",
+            "\n```text\n    ```\n[broken](nope-indented-close.md)\n```\n",
+        )
+        self.assertEqual([], self._messages())
+
+    def test_indented_code_block_links_are_ignored(self) -> None:
+        self._append("GUIDE.md", "\n    [broken](nope-indented-code.md)\n")
+        self.assertEqual([], self._messages())
+
+    def test_inline_link_reports_exact_line_in_multiline_paragraph(self) -> None:
+        self._append(
+            "GUIDE.md",
+            "\nParagraph first line\n[Missing](nope-second-line.md)\n",
+        )
+        self._assert_message(
+            "GUIDE.md:8: relative link target 'nope-second-line.md' does not exist"
+        )
+
+    def test_inline_link_line_ignores_matching_code_span(self) -> None:
+        self._append(
+            "GUIDE.md",
+            "\n`[code](nope-locator.md)`\n[real](nope-locator.md)\n",
+        )
+        self._assert_message(
+            "GUIDE.md:8: relative link target 'nope-locator.md' does not exist"
+        )
+
+    def test_inline_link_line_handles_balanced_parentheses(self) -> None:
+        self._append("GUIDE.md", "\nText\n[Bad](nope(one).md)\n")
+        self._assert_message(
+            "GUIDE.md:8: relative link target 'nope(one).md' does not exist"
+        )
+
+    def test_nested_image_line_is_reported(self) -> None:
+        self._append(
+            "GUIDE.md",
+            "\nText\n[![alt](nope-image.png)](GUIDE.md)\n",
+        )
+        self._assert_message(
+            "GUIDE.md:8: relative link target 'nope-image.png' does not exist"
+        )
+
+    def test_table_cells_accept_escaped_pipes(self) -> None:
+        self._replace(
+            "checks/INDEX.md",
+            "`ENAMETOOLONG`",
+            "`a\\|b`, `x\\|y`",
+        )
+        self.assertEqual([], self._messages())
+
+    def test_index_row_with_missing_last_column_fails(self) -> None:
+        self._replace("checks/INDEX.md", "| Mojibake |", "|")
+        self._assert_message(
+            "checks/INDEX.md:9: expected 6 table cells, found 5"
+        )
+
+    def test_index_row_with_extra_column_fails(self) -> None:
+        self._replace("checks/INDEX.md", "| Mojibake |", "| Mojibake | Extra |")
+        self._assert_message(
+            "checks/INDEX.md:9: expected 6 table cells, found 7"
+        )
+
     def test_incidental_count_phrases_are_ignored(self) -> None:
         self._append("GUIDE.md", "\nRun 3 checks in shell-encoding during triage.\n")
+        self.assertEqual([], self._messages())
+
+    def test_count_phrases_inside_code_are_ignored(self) -> None:
+        self._append(
+            "GUIDE.md",
+            "\n`3 checks across 3 categories`\n\n```text\n3 checks across 3 categories\n```\n",
+        )
         self.assertEqual([], self._messages())
 
     def test_check_count_drift_fails(self) -> None:
