@@ -41,6 +41,7 @@ from typing import Any, Iterator, Sequence
 try:
     import yaml
     from markdown_it import MarkdownIt
+    from markdown_it.rules_block.table import escapedSplit
     from markdown_it.token import Token
     from yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
 except ModuleNotFoundError as exc:
@@ -178,6 +179,18 @@ def _parse_frontmatter(
     """
     lines = text.splitlines()
     if not lines or _DELIMITER_RE.match(lines[0]) is None:
+        if text.startswith("\ufeff"):
+            return (
+                None,
+                {},
+                [
+                    (
+                        1,
+                        "file must not start with a UTF-8 BOM before the "
+                        "'---' frontmatter block",
+                    )
+                ],
+            )
         return None, {}, [(1, "file must start with a '---' frontmatter block")]
     close_at: int | None = None
     for offset in range(1, len(lines)):
@@ -240,6 +253,19 @@ def _parse_frontmatter(
         key_lines[key] = lineno
         fields[key] = _frontmatter_value(value_node, key, errors)
     return fields, key_lines, errors
+
+
+def _mask_frontmatter(text: str) -> str:
+    """Blank leading YAML frontmatter while preserving line numbers."""
+    lines = text.splitlines()
+    if not lines or _DELIMITER_RE.match(lines[0]) is None:
+        return text
+    end = len(lines)
+    for offset in range(1, len(lines)):
+        if _DELIMITER_RE.match(lines[offset]) is not None:
+            end = offset + 1
+            break
+    return "\n".join([""] * end + lines[end:])
 
 
 def _scalar(fields: Frontmatter, key: str) -> str | None:
@@ -452,24 +478,49 @@ def _tables(tokens: Sequence[Token]) -> Iterator[tuple[list[str], list[tuple[int
             yield header, rows
 
 
+def _raw_table_cell_count(line: str) -> int:
+    cells = escapedSplit(line.strip())
+    if cells and not cells[0]:
+        cells.pop(0)
+    if cells and not cells[-1]:
+        cells.pop()
+    return len(cells)
+
+
 def _parse_index(
-    index_path: Path, text: str, diagnostics: list[Diagnostic]
+    index_path: Path,
+    tokens: Sequence[Token],
+    lines: Sequence[str],
+    diagnostics: list[Diagnostic],
 ) -> list[IndexRow] | None:
-    tokens, _ = _parse_markdown(text)
     for header, rows in _tables(tokens):
         if header != list(INDEX_HEADER):
             continue
-        return [
-            IndexRow(
-                line=line,
-                check_id=cells[0],
-                category=cells[1],
-                severity=cells[2],
-                requires_admin=cells[3],
-                path=cells[4],
+        parsed_rows: list[IndexRow] = []
+        for line, cells in rows:
+            raw = lines[line - 1] if 0 < line <= len(lines) else ""
+            cell_count = _raw_table_cell_count(raw)
+            if cell_count != len(INDEX_HEADER):
+                diagnostics.append(
+                    Diagnostic(
+                        index_path,
+                        line,
+                        f"expected {len(INDEX_HEADER)} table cells, "
+                        f"found {cell_count}",
+                    )
+                )
+                continue
+            parsed_rows.append(
+                IndexRow(
+                    line=line,
+                    check_id=cells[0],
+                    category=cells[1],
+                    severity=cells[2],
+                    requires_admin=cells[3],
+                    path=cells[4],
+                )
             )
-            for line, cells in rows
-        ]
+        return parsed_rows
     diagnostics.append(
         Diagnostic(
             index_path,
@@ -631,44 +682,122 @@ def _validate_link_target(
         )
 
 
-def _locate_inline_target(token: Token, target: str, start: int) -> tuple[int, int] | None:
+def _mask_inline_code(text: str) -> str:
+    """Blank CommonMark code spans while preserving newlines."""
+    chars = list(text)
+    index = 0
+    while index < len(text):
+        if text[index] != "`":
+            index += 1
+            continue
+        start = index
+        while index < len(text) and text[index] == "`":
+            index += 1
+        size = index - start
+        search = index
+        close = -1
+        while search < len(text):
+            if text[search] != "`":
+                search += 1
+                continue
+            run_start = search
+            while search < len(text) and text[search] == "`":
+                search += 1
+            if search - run_start == size:
+                close = run_start
+                break
+        if close < 0:
+            continue
+        for position in range(start, close + size):
+            if chars[position] != "\n":
+                chars[position] = " "
+        index = close + size
+    return "".join(chars)
+
+
+def _is_escaped(text: str, index: int) -> bool:
+    backslashes = 0
+    index -= 1
+    while index >= 0 and text[index] == "\\":
+        backslashes += 1
+        index -= 1
+    return backslashes % 2 == 1
+
+
+def _inline_destination(content: str, start: int) -> tuple[str, int] | None:
+    cursor = start
+    while cursor < len(content) and content[cursor] in " \t\n":
+        cursor += 1
+    if cursor >= len(content):
+        return None
+    if content[cursor] == "<":
+        end = cursor + 1
+        while end < len(content) and content[end] != "\n":
+            if content[end] == "\\":
+                end += 2
+                continue
+            if content[end] == ">":
+                return content[cursor + 1 : end], end + 1
+            end += 1
+        return None
+    end = cursor
+    depth = 0
+    while end < len(content):
+        char = content[end]
+        if char == "\\" and end + 1 < len(content):
+            end += 2
+            continue
+        if char in " \t\n":
+            break
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        end += 1
+    if depth:
+        return None
+    return content[cursor:end], end
+
+
+def _locate_inline_target(
+    token: Token, masked: str, target: str, start: int, stop: int, last: bool = False
+) -> tuple[int, int] | None:
     """Locate an inline link destination in the block source for its line number."""
     content = token.content
     variants = {target, urllib.parse.unquote(target)}
+    found: tuple[int, int] | None = None
     position = start
-    while True:
-        marker = content.find("](", position)
-        if marker < 0:
-            return None
-        cursor = marker + 2
-        while cursor < len(content) and content[cursor] in " \t\n":
-            cursor += 1
-        if cursor < len(content) and content[cursor] == "<":
-            end = content.find(">", cursor + 1)
-            if end < 0:
-                return None
-            raw = content[cursor + 1 : end]
-            after = end + 1
-        else:
-            end = cursor
-            while end < len(content) and content[end] not in " \t\n)":
-                end += 1
-            raw = content[cursor:end]
-            after = end
+    while position < stop:
+        marker = masked.find("](", position)
+        if marker < 0 or marker >= stop:
+            return found
+        position = marker + 2
+        if _is_escaped(masked, marker):
+            continue
+        destination = _inline_destination(content, marker + 2)
+        if destination is None:
+            continue
+        raw, after = destination
         if (
             raw in variants
             or urllib.parse.unquote(raw) in variants
             or raw.replace("\\", "") in variants
         ):
             line = token.map[0] + 1 + content.count("\n", 0, marker)
-            return line, after
-        position = marker + 2
+            found = (line, after)
+            if not last:
+                return found
+    return found
 
 
 def _inline_links(tokens: Sequence[Token]) -> Iterator[tuple[str, int]]:
     for token in tokens:
         if token.type != "inline" or token.map is None:
             continue
+        content = token.content
+        masked = _mask_inline_code(content)
         cursor = 0
         for child in token.children or ():
             if child.type == "link_open":
@@ -683,11 +812,18 @@ def _inline_links(tokens: Sequence[Token]) -> Iterator[tuple[str, int]]:
                 continue
             if not target:
                 continue
-            located = _locate_inline_target(token, target, cursor)
+            located = _locate_inline_target(
+                token, masked, target, cursor, len(masked)
+            )
+            if located is None and cursor > 0:
+                located = _locate_inline_target(
+                    token, masked, target, 0, cursor, last=True
+                )
             if located is None:
                 yield target, token.map[0] + 1
             else:
-                line, cursor = located
+                line, after = located
+                cursor = max(cursor, after)
                 yield target, line
 
 
@@ -790,11 +926,18 @@ def validate_repo(root: Path) -> list[Diagnostic]:
         texts[path] = text
         check_fields[rel] = _validate_check(path, text, diagnostics)
 
+    parsed_index: tuple[list[Token], dict[str, Any]] | None = None
     if index_path.is_file():
         index_text = _read_text(index_path, diagnostics)
         if index_text is not None:
             texts[index_path] = index_text
-            rows = _parse_index(index_path, index_text, diagnostics)
+            parsed_index = _parse_markdown(index_text)
+            rows = _parse_index(
+                index_path,
+                parsed_index[0],
+                index_text.splitlines(),
+                diagnostics,
+            )
             if rows is not None:
                 _validate_registry(
                     root, index_path, rows, check_files, check_fields, diagnostics
@@ -802,7 +945,15 @@ def validate_repo(root: Path) -> list[Diagnostic]:
     else:
         diagnostics.append(Diagnostic(index_path, 1, "missing checks/INDEX.md"))
 
-    documents = {path: _parse_markdown(text) for path, text in texts.items()}
+    check_paths = set(check_files.values())
+    documents: dict[Path, tuple[list[Token], dict[str, Any]]] = {}
+    for path, text in texts.items():
+        if path == index_path and parsed_index is not None:
+            documents[path] = parsed_index
+        elif path in check_paths:
+            documents[path] = _parse_markdown(_mask_frontmatter(text))
+        else:
+            documents[path] = _parse_markdown(text)
     _check_links(root, documents, diagnostics)
 
     category_count = len({rel.split("/")[1] for rel in check_files})

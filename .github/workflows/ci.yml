@@ -24,4 +24,4 @@ jobs:
         run: uv run --script scripts/validate-index.py
 
       - name: Run validator unit tests
-        run: uv run --with pyyaml --with markdown-it-py python3 -m unittest discover -s scripts -p 'test_*.py'
+        run: uv run --with "pyyaml>=6" --with "markdown-it-py>=3" python3 -m unittest discover -s scripts -p 'test_*.py'

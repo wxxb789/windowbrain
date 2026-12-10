@@ -1,7 +1,7 @@
 """Regression tests for scripts/validate-index.py.
 
 Run with:
-    python3 -m unittest discover -s scripts -p 'test_*.py'
+    uv run --with "pyyaml>=6" --with "markdown-it-py>=3" python3 -m unittest discover -s scripts -p 'test_*.py'
 """
 
 from __future__ import annotations
@@ -241,6 +241,21 @@ class MutationTests(FixtureTestCase):
             "checks/shell-encoding/utf8-console.md:5: duplicate frontmatter key 'severity'"
         )
 
+    def test_frontmatter_link_like_text_is_not_validated(self) -> None:
+        check = "checks/shell-encoding/utf8-console.md"
+        self._replace(
+            check,
+            "  - symptom two",
+            '  - "see [missing](nope-frontmatter.md)"',
+        )
+        self.assertEqual([], self._messages())
+
+    def test_bom_before_frontmatter_reports_clear_diagnostic(self) -> None:
+        check = self.root / "checks/shell-encoding/utf8-console.md"
+        text = check.read_text(encoding="utf-8")
+        check.write_text("\ufeff" + text, encoding="utf-8", newline="\n")
+        self._assert_message("must not start with a UTF-8 BOM")
+
     def test_index_field_mismatch_fails(self) -> None:
         self._replace(
             "checks/INDEX.md",
@@ -358,6 +373,30 @@ class MutationTests(FixtureTestCase):
             "GUIDE.md:8: relative link target 'nope-second-line.md' does not exist"
         )
 
+    def test_inline_link_line_ignores_matching_code_span(self) -> None:
+        self._append(
+            "GUIDE.md",
+            "\n`[code](nope-locator.md)`\n[real](nope-locator.md)\n",
+        )
+        self._assert_message(
+            "GUIDE.md:8: relative link target 'nope-locator.md' does not exist"
+        )
+
+    def test_inline_link_line_handles_balanced_parentheses(self) -> None:
+        self._append("GUIDE.md", "\nText\n[Bad](nope(one).md)\n")
+        self._assert_message(
+            "GUIDE.md:8: relative link target 'nope(one).md' does not exist"
+        )
+
+    def test_nested_image_line_is_reported(self) -> None:
+        self._append(
+            "GUIDE.md",
+            "\nText\n[![alt](nope-image.png)](GUIDE.md)\n",
+        )
+        self._assert_message(
+            "GUIDE.md:8: relative link target 'nope-image.png' does not exist"
+        )
+
     def test_table_cells_accept_escaped_pipes(self) -> None:
         self._replace(
             "checks/INDEX.md",
@@ -365,6 +404,18 @@ class MutationTests(FixtureTestCase):
             "`a\\|b`, `x\\|y`",
         )
         self.assertEqual([], self._messages())
+
+    def test_index_row_with_missing_last_column_fails(self) -> None:
+        self._replace("checks/INDEX.md", "| Mojibake |", "|")
+        self._assert_message(
+            "checks/INDEX.md:9: expected 6 table cells, found 5"
+        )
+
+    def test_index_row_with_extra_column_fails(self) -> None:
+        self._replace("checks/INDEX.md", "| Mojibake |", "| Mojibake | Extra |")
+        self._assert_message(
+            "checks/INDEX.md:9: expected 6 table cells, found 7"
+        )
 
     def test_incidental_count_phrases_are_ignored(self) -> None:
         self._append("GUIDE.md", "\nRun 3 checks in shell-encoding during triage.\n")

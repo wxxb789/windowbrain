@@ -22,7 +22,7 @@ Maintenance contract for AI agents editing the `windowbrain` repository.
 `scripts/` and `.github/workflows/` are repository maintenance only; consumers never execute them.
 
 - `uv run --script scripts/validate-index.py` — validates INDEX parity, check frontmatter, relative Markdown links, and check-count claims; provisions the PEP 723 dependencies (`pyyaml>=6`, `markdown-it-py>=3`).
-- `uv run --with pyyaml --with markdown-it-py python3 -m unittest discover -s scripts -p 'test_*.py'` — validator regression tests.
+- `uv run --with "pyyaml>=6" --with "markdown-it-py>=3" python3 -m unittest discover -s scripts -p 'test_*.py'` — validator regression tests.
 
 Run both before committing any check or `checks/INDEX.md` change. CI runs the same commands on push to `main` and on pull requests.
 
