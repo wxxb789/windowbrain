@@ -5,7 +5,7 @@ Maintenance contract for AI agents editing the `windowbrain` repository.
 ## Repo Contract
 
 - Pure Markdown, prompt-first repository. Do not add runtime code, build tooling, or package manifests unless explicitly requested.
-  - Exception: repository validation tooling under `scripts/` (see Validation Tooling below).
+  - Exception: repository validation tooling under `.harness/` (see Validation Tooling below).
 - Target audience split:
   - `README.md` and `README.zh-CN.md`: human + AI agent entrypoints.
   - All other `.md` files (`GUIDE.md`, `AGENTS.md`, `checks/**`, `templates/**`): strictly AI-agent-facing (`en-US`). Optimize for unambiguous execution, exact commands, and deterministic pass/fail predicates. Omit human prose padding.
@@ -19,12 +19,12 @@ Maintenance contract for AI agents editing the `windowbrain` repository.
 
 ## Validation Tooling (Repo-Dev Only)
 
-`scripts/` and `.github/workflows/` are repository maintenance only; consumers never execute them.
+`.harness/` and `.github/workflows/` are repository maintenance only; consumers never execute them. See [`.harness/README.md`](.harness/README.md).
 
-- `uv run --script scripts/validate-index.py` — validates INDEX parity, check frontmatter, relative Markdown links, and check-count claims; provisions the PEP 723 dependencies (`pyyaml>=6`, `markdown-it-py>=3`).
-- `uv run --with "pyyaml>=6" --with "markdown-it-py>=3" python3 -m unittest discover -s scripts -p 'test_*.py'` — validator regression tests.
+- `uv run --script .harness/check.py` — single gate. Runs, in order: `validate-index` (`.harness/validate_index.py`: INDEX parity, check frontmatter, relative Markdown links, check-count claims), `self-test` (`unittest` over `.harness/tests/`), and `eol` (`git ls-files --eol` must show no `i/crlf` or `i/mixed` tracked text files). The PEP 723 headers in `.harness/check.py` and `.harness/validate_index.py` are the only dependency path (`pyyaml>=6`, `markdown-it-py>=3`); no `requirements.txt`.
+- `uv run --script .harness/check.py --list` / `--json` — inspect check ids or emit the machine report. Exit `0` pass, `1` check failure, `2` bad invocation or setup error.
 
-Run both before committing any check or `checks/INDEX.md` change. CI runs the same commands on push to `main` and on pull requests.
+Run the gate before committing any check or `checks/INDEX.md` change. CI runs the same command on push to `main` and on pull requests.
 
 ## Authoring a Check
 

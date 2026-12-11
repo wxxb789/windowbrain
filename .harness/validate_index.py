@@ -19,7 +19,7 @@ Checks performed:
   4. Exact check-count claims in the READMEs/GUIDE match the real check count.
 
 Usage:
-    uv run --script scripts/validate-index.py [repo-root]
+    uv run --script .harness/validate_index.py [repo-root]
 
 Diagnostics are printed as ``path:line: message``. Exit code 0 means every
 invariant holds; 1 means at least one diagnostic was printed; 2 means the
@@ -47,7 +47,7 @@ try:
 except ModuleNotFoundError as exc:
     print(
         f"validate-index: missing dependency '{exc.name}'; "
-        "run `uv run --script scripts/validate-index.py`",
+        "run `uv run --script .harness/validate_index.py`",
         file=sys.stderr,
     )
     raise SystemExit(2)
@@ -971,7 +971,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "root",
         nargs="?",
         type=Path,
-        help="repository root (default: the parent of the scripts/ directory)",
+        help="repository root (default: the parent of the .harness/ directory)",
     )
     args = parser.parse_args(argv)
     if sys.version_info < (3, 11):
