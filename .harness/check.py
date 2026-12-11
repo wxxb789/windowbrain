@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -42,6 +43,7 @@ MAX_TOTAL_FAILURE_LINES = 120
 DEFAULT_CMD_TIMEOUT_SECS = 300.0
 WAIT_POLL_INTERVAL_SECS = 0.25
 NON_LF_INDEX_MODES = frozenset({"i/crlf", "i/mixed"})
+RAN_TESTS_RE = re.compile(r"^Ran (\d+)\s+tests?\s+in\b")
 
 HARNESS_DIR = Path(os.path.realpath(__file__)).parent
 REPO_ROOT = HARNESS_DIR.parent
@@ -257,7 +259,9 @@ def _exit_detail(outcome: CmdOutcome) -> str:
 
 
 def _check_validate_index(root: Path) -> CheckResult:
-    script = HARNESS_DIR / "validate_index.py"
+    script = root / ".harness" / "validate_index.py"
+    if not script.is_file():
+        return CheckResult("FAIL", f"missing validator: {script}")
     outcome = _run_cmd([sys.executable, str(script), str(root)], cwd=root)
     if outcome.setup_error:
         return CheckResult("FAIL", outcome.stderr, setup_error=True)
@@ -276,7 +280,10 @@ def _check_validate_index(root: Path) -> CheckResult:
         None,
     )
     return CheckResult(
-        "FAIL", summary or _exit_detail(outcome), _failure_lines(outcome)
+        "FAIL",
+        summary or _exit_detail(outcome),
+        _failure_lines(outcome),
+        setup_error=outcome.returncode == 2,
     )
 
 
@@ -303,9 +310,23 @@ def _check_self_test(root: Path) -> CheckResult:
         return CheckResult("SKIP", outcome.stderr)
     lines = _normalize_lines(f"{outcome.stdout}\n{outcome.stderr}")
     if outcome.returncode == 0:
-        summary = next((line for line in lines if line.startswith("Ran ")), None)
-        summary = summary or "unittest suite passed"
-        return CheckResult("PASS", summary)
+        match = next(
+            (actual for actual in (RAN_TESTS_RE.match(line) for line in lines) if actual),
+            None,
+        )
+        if match is None:
+            return CheckResult(
+                "FAIL",
+                "unittest reported no test-count summary (empty instrument)",
+                _failure_lines(outcome, tail=True),
+            )
+        if int(match.group(1)) == 0:
+            return CheckResult(
+                "FAIL",
+                "unittest ran 0 tests (empty instrument)",
+                _failure_lines(outcome, tail=True),
+            )
+        return CheckResult("PASS", match.string)
     return CheckResult("FAIL", _exit_detail(outcome), _failure_lines(outcome, tail=True))
 
 
