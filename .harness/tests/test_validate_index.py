@@ -1,7 +1,7 @@
-"""Regression tests for scripts/validate-index.py.
+"""Regression tests for .harness/validate_index.py.
 
 Run with:
-    uv run --with "pyyaml>=6" --with "markdown-it-py>=3" python3 -m unittest discover -s scripts -p 'test_*.py'
+    uv run --script .harness/check.py
 """
 
 from __future__ import annotations
@@ -13,8 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-VALIDATOR_PATH = REPO_ROOT / "scripts" / "validate-index.py"
+REPO_ROOT = Path(__file__).resolve().parents[2]
+VALIDATOR_PATH = REPO_ROOT / ".harness" / "validate_index.py"
 
 
 def _load_validator():
