@@ -1,0 +1,19 @@
+# Secret scan configuration for windowbrain (gitleaks 8.x, embedded default rules).
+#
+# windowbrain is a public pure-Markdown repository. Keep the allowlist minimal:
+# only documented placeholder examples or test fixtures if ever needed; real
+# credentials must always fail the gate.
+
+title = "windowbrain"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Test fixtures and documented example placeholders"
+paths = [
+  '''^\.harness/tests/''',
+]
+regexes = [
+  '''AKIAIOSFODNN7EXAMPLE''',
+]

@@ -24,29 +24,48 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
-import signal
-import subprocess
 import sys
-import tempfile
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+HARNESS_DIR = Path(os.path.realpath(__file__)).parent
+REPO_ROOT = HARNESS_DIR.parent
+if str(HARNESS_DIR) not in sys.path:
+    sys.path.insert(0, str(HARNESS_DIR))
+
+import validate_index  # noqa: E402
+from lib import hygiene, proc as proc_lib  # noqa: E402
+from lib.proc import (  # noqa: E402
+    DEFAULT_CMD_TIMEOUT_SECS,
+    MAX_LINES_PER_CHECK,
+    WAIT_POLL_INTERVAL_SECS,
+    CmdOutcome,
+    exit_detail,
+    failure_lines,
+    normalize_lines,
+    read_temp_output,
+    resolve_executable,
+    run_cmd,
+    terminate_process_tree,
+)
+
 Status = Literal["PASS", "FAIL", "SKIP", "BOUNDARY"]
 
 SCHEMA_VERSION = 1
-MAX_LINES_PER_CHECK = 25
 MAX_TOTAL_FAILURE_LINES = 120
-DEFAULT_CMD_TIMEOUT_SECS = 300.0
-WAIT_POLL_INTERVAL_SECS = 0.25
 NON_LF_INDEX_MODES = frozenset({"i/crlf", "i/mixed"})
 RAN_TESTS_RE = re.compile(r"^Ran (\d+)\s+tests?\s+in\b")
 
-HARNESS_DIR = Path(os.path.realpath(__file__)).parent
-REPO_ROOT = HARNESS_DIR.parent
+# Module-level aliases preserved for unit-test patching ergonomics.
+_resolve_executable = resolve_executable
+_read_temp_output = read_temp_output
+_terminate_process_tree = terminate_process_tree
+_run_cmd = run_cmd
+_failure_lines = failure_lines
 
 
 @dataclass(frozen=True)
@@ -76,221 +95,34 @@ class ExecutedCheck:
     setup_error: bool = False
 
 
-@dataclass(frozen=True)
-class CmdOutcome:
-    returncode: int | None
-    stdout: str
-    stderr: str
-    setup_error: bool = False
-    timed_out: bool = False
-    timeout_detail: str = ""
-
-
-def _creation_flags() -> int:
-    if sys.platform != "win32":
-        return 0
-    return subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-
-
-def _resolve_executable(name: str) -> str | None:
-    if os.path.isabs(name) and os.path.isfile(name):
-        return name
-    return shutil.which(name)
-
-
-def _normalize_lines(text: str) -> list[str]:
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    return [line for line in normalized.split("\n") if line.strip()]
-
-
-def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    if sys.platform == "win32":
-        taskkill = shutil.which("taskkill")
-        if taskkill is not None:
-            try:
-                subprocess.run(
-                    [taskkill, "/PID", str(proc.pid), "/T", "/F"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=10,
-                    creationflags=subprocess.CREATE_NO_WINDOW,
-                )
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-        try:
-            proc.kill()
-        except OSError:
-            pass
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            try:
-                proc.kill()
-            except OSError:
-                pass
-    try:
-        proc.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        pass
-
-
-def _read_temp_output(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="replace")
-
-
-def _wait_for_process(
-    proc: subprocess.Popen[bytes],
-    cmd: Sequence[str],
-    timeout: float,
-) -> int:
-    deadline = time.monotonic() + timeout
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            rc = proc.poll()
-            if rc is not None:
-                return rc
-            raise subprocess.TimeoutExpired(cmd, timeout)
-        # Poll in bounded slices so Windows CPython's WaitForSingleObject wakes
-        # promptly to deliver Ctrl-C (KeyboardInterrupt) instead of blocking
-        # until the child exits.
-        try:
-            return proc.wait(timeout=min(WAIT_POLL_INTERVAL_SECS, remaining))
-        except subprocess.TimeoutExpired:
-            if time.monotonic() >= deadline:
-                raise subprocess.TimeoutExpired(cmd, timeout) from None
-
-
-def _run_cmd(
-    argv: Sequence[str],
-    cwd: Path,
-    *,
-    timeout: float = DEFAULT_CMD_TIMEOUT_SECS,
-) -> CmdOutcome:
-    executable = _resolve_executable(argv[0])
-    if executable is None:
-        return CmdOutcome(None, "", f"executable not found on PATH: {argv[0]}")
-
-    # Spawn native executables without a shell; refuse Windows .cmd/.bat batch
-    # shims because cmd.exe breaks no-shell guarantees and CRT argv quoting.
-    if sys.platform == "win32" and Path(executable).suffix.lower() in (".cmd", ".bat"):
-        return CmdOutcome(
-            None,
-            "",
-            f"refusing Windows batch shim without shell: {executable}",
-            setup_error=True,
-        )
-
-    cmd = [executable, *argv[1:]]
-    # Redirect stdio to temp files instead of pipes so a grandchild that
-    # inherits handles cannot block deadline enforcement after tree kill.
-    with tempfile.TemporaryDirectory(
-        prefix="windowbrain-check-", ignore_cleanup_errors=True
-    ) as tmpdir:
-        out_path = Path(tmpdir) / "stdout.txt"
-        err_path = Path(tmpdir) / "stderr.txt"
-        try:
-            with out_path.open("wb") as out_f, err_path.open("wb") as err_f:
-                popen_kwargs: dict[str, object] = {
-                    "cwd": str(cwd),
-                    "stdin": subprocess.DEVNULL,
-                    "stdout": out_f,
-                    "stderr": err_f,
-                }
-                if sys.platform == "win32":
-                    popen_kwargs["creationflags"] = _creation_flags()
-                else:
-                    popen_kwargs["start_new_session"] = True
-                proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
-                try:
-                    rc = _wait_for_process(proc, cmd, timeout)
-                except subprocess.TimeoutExpired:
-                    _terminate_process_tree(proc)
-                    timeout_msg = f"command timed out after {timeout:g}s: {argv[0]}"
-                    try:
-                        stdout = _read_temp_output(out_path)
-                        stderr = _read_temp_output(err_path)
-                    except OSError as read_exc:
-                        stdout = ""
-                        stderr = f"failed to read output after timeout: {read_exc}"
-                    combined_err = f"{timeout_msg}\n{stderr}".strip()
-                    return CmdOutcome(
-                        -1,
-                        stdout,
-                        combined_err,
-                        timed_out=True,
-                        timeout_detail=timeout_msg,
-                    )
-                except KeyboardInterrupt:
-                    _terminate_process_tree(proc)
-                    raise
-        except OSError as exc:
-            return CmdOutcome(
-                None, "", f"failed to launch {argv[0]}: {exc}", setup_error=True
-            )
-        try:
-            stdout = _read_temp_output(out_path)
-            stderr = _read_temp_output(err_path)
-        except OSError as exc:
-            return CmdOutcome(
-                None,
-                "",
-                f"failed to read captured output for {argv[0]}: {exc}",
-                setup_error=True,
-            )
-        return CmdOutcome(rc, stdout, stderr)
-
-
-def _failure_lines(outcome: CmdOutcome, *, tail: bool = False) -> tuple[str, ...]:
-    lines = _normalize_lines(f"{outcome.stdout}\n{outcome.stderr}")
-    if outcome.timed_out:
-        rest = [line for line in lines if line != outcome.timeout_detail]
-        budget = MAX_LINES_PER_CHECK - 1
-        trimmed = rest[-budget:] if tail else rest[:budget]
-        return (outcome.timeout_detail, *trimmed)
-    return tuple(lines[-MAX_LINES_PER_CHECK:] if tail else lines[:MAX_LINES_PER_CHECK])
-
-
-def _exit_detail(outcome: CmdOutcome) -> str:
-    if outcome.timed_out:
-        return outcome.timeout_detail
-    return f"exit {outcome.returncode}"
-
-
 def _check_validate_index(root: Path) -> CheckResult:
+    """Run validate_repo in-process to avoid redundant Python/parser cold start."""
     script = root / ".harness" / "validate_index.py"
     if not script.is_file():
         return CheckResult("FAIL", f"missing validator: {script}")
-    outcome = _run_cmd([sys.executable, str(script), str(root)], cwd=root)
-    if outcome.setup_error:
-        return CheckResult("FAIL", outcome.stderr, setup_error=True)
-    if outcome.returncode is None:
-        return CheckResult("SKIP", outcome.stderr)
-    if outcome.returncode == 0:
-        lines = _normalize_lines(outcome.stdout)
-        summary = lines[-1] if lines else "validate-index: OK"
-        return CheckResult("PASS", summary)
-    summary = next(
-        (
-            line
-            for line in reversed(_normalize_lines(outcome.stderr))
-            if line.startswith("validate-index:")
-        ),
-        None,
-    )
+    if sys.version_info < (3, 11):
+        return CheckResult(
+            "FAIL", "validate-index: Python 3.11+ is required", setup_error=True
+        )
+    resolved_root = root.resolve()
+    if not resolved_root.is_dir():
+        return CheckResult(
+            "FAIL",
+            f"validate-index: {resolved_root} is not a directory",
+            setup_error=True,
+        )
+    diagnostics = validate_index.validate_repo(resolved_root)
+    if not diagnostics:
+        return CheckResult("PASS", "validate-index: OK")
+    rendered = tuple(d.render(resolved_root) for d in diagnostics[:MAX_LINES_PER_CHECK])
     return CheckResult(
         "FAIL",
-        summary or _exit_detail(outcome),
-        _failure_lines(outcome),
-        setup_error=outcome.returncode == 2,
+        f"validate-index: {len(diagnostics)} error(s) under {resolved_root}",
+        rendered,
     )
 
 
-def _check_self_test(root: Path) -> CheckResult:
-    tests_dir = root / ".harness" / "tests"
-    if not tests_dir.is_dir():
-        return CheckResult("FAIL", f"missing test directory: {tests_dir}")
+def _run_test_file(root: Path, tests_dir: Path, test_file: Path) -> tuple[str, CmdOutcome]:
     outcome = _run_cmd(
         [
             sys.executable,
@@ -300,34 +132,75 @@ def _check_self_test(root: Path) -> CheckResult:
             "-s",
             str(tests_dir),
             "-p",
-            "test_*.py",
+            test_file.name,
         ],
         cwd=root,
     )
-    if outcome.setup_error:
-        return CheckResult("FAIL", outcome.stderr, setup_error=True)
-    if outcome.returncode is None:
-        return CheckResult("SKIP", outcome.stderr)
-    lines = _normalize_lines(f"{outcome.stdout}\n{outcome.stderr}")
-    if outcome.returncode == 0:
+    return test_file.name, outcome
+
+
+def _check_self_test(root: Path) -> CheckResult:
+    tests_dir = root / ".harness" / "tests"
+    if not tests_dir.is_dir():
+        return CheckResult("FAIL", f"missing test directory: {tests_dir}")
+    test_files = sorted(tests_dir.glob("test_*.py"))
+    if not test_files:
+        return CheckResult("FAIL", "unittest ran 0 tests (empty instrument)")
+
+    workers = min(len(test_files), max(1, os.cpu_count() or 2))
+    if workers == 1:
+        results = [_run_test_file(root, tests_dir, test_files[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(_run_test_file, root, tests_dir, tf) for tf in test_files
+            ]
+            results = [future.result() for future in futures]
+
+    total_tests = 0
+    failed_details: list[str] = []
+    failed_lines: list[str] = []
+    for name, outcome in results:
+        if outcome.setup_error:
+            return CheckResult("FAIL", outcome.stderr, setup_error=True)
+        if outcome.returncode is None:
+            return CheckResult("SKIP", outcome.stderr)
+        lines = normalize_lines(f"{outcome.stdout}\n{outcome.stderr}")
+        if outcome.returncode != 0:
+            failed_details.append(f"{name}: {exit_detail(outcome)}")
+            failed_lines.extend(_failure_lines(outcome, tail=True))
+            continue
         match = next(
-            (actual for actual in (RAN_TESTS_RE.match(line) for line in lines) if actual),
+            (m for m in (RAN_TESTS_RE.match(line) for line in lines) if m),
             None,
         )
         if match is None:
             return CheckResult(
                 "FAIL",
-                "unittest reported no test-count summary (empty instrument)",
+                f"{name}: unittest reported no test-count summary (empty instrument)",
                 _failure_lines(outcome, tail=True),
             )
-        if int(match.group(1)) == 0:
+        count = int(match.group(1))
+        if count == 0:
             return CheckResult(
                 "FAIL",
-                "unittest ran 0 tests (empty instrument)",
+                f"{name}: unittest ran 0 tests (empty instrument)",
                 _failure_lines(outcome, tail=True),
             )
-        return CheckResult("PASS", match.string)
-    return CheckResult("FAIL", _exit_detail(outcome), _failure_lines(outcome, tail=True))
+        total_tests += count
+
+    if failed_details:
+        return CheckResult(
+            "FAIL",
+            "; ".join(failed_details),
+            tuple(failed_lines[-MAX_LINES_PER_CHECK:]),
+        )
+    if total_tests == 0:
+        return CheckResult("FAIL", "unittest ran 0 tests (empty instrument)")
+    return CheckResult(
+        "PASS",
+        f"Ran {total_tests} tests across {len(test_files)} file(s)",
+    )
 
 
 def _parse_non_lf_paths(stdout: str) -> list[tuple[str, str]]:
@@ -376,6 +249,14 @@ def _check_eol(root: Path) -> CheckResult:
     )
 
 
+def _check_lockfile_hygiene(root: Path) -> CheckResult:
+    return hygiene.run_lockfile_hygiene(root, CheckResult)
+
+
+def _check_gitleaks(root: Path) -> CheckResult:
+    return hygiene.run_gitleaks(root, CheckResult)
+
+
 DEFAULT_CHECKS: tuple[CheckSpec, ...] = (
     CheckSpec(
         "validate-index",
@@ -385,6 +266,19 @@ DEFAULT_CHECKS: tuple[CheckSpec, ...] = (
     ),
     CheckSpec("self-test", "Harness test suite passes", "core", _check_self_test),
     CheckSpec("eol", "Tracked text files use LF", "core", _check_eol),
+    CheckSpec(
+        "lockfile-hygiene",
+        "Tracked files free of corporate mirrors and lockfile sha1- entries",
+        "core",
+        _check_lockfile_hygiene,
+    ),
+    CheckSpec(
+        "gitleaks",
+        "Secret scan (gitleaks)",
+        "core",
+        _check_gitleaks,
+        required=False,
+    ),
 )
 
 
