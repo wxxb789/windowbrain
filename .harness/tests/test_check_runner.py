@@ -294,6 +294,52 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertEqual(result.status, "FAIL")
         self.assertIn("no test-count summary", result.detail)
 
+    def test_self_test_single_worker_runs_all_files_and_aggregates_failures(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / ".harness" / "tests"
+            tests_dir.mkdir(parents=True)
+            for idx in range(3):
+                (tests_dir / f"test_mod_{idx}.py").write_text(
+                    "import unittest\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertTrue(True)\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+            with mock.patch.object(check_runner.os, "cpu_count", return_value=1):
+                passed = check_runner._check_self_test(root)
+            self.assertEqual(passed.status, "PASS", passed.detail)
+            self.assertEqual(passed.detail, "Ran 3 tests across 3 file(s)")
+
+            # First file returns empty-instrument, second fails, third passes:
+            # all files must execute and both failures must surface together.
+            outcomes = {
+                "test_mod_0.py": check_runner.CmdOutcome(0, "", ""),
+                "test_mod_1.py": check_runner.CmdOutcome(1, "", "FAIL: boom_second"),
+                "test_mod_2.py": check_runner.CmdOutcome(0, "", "Ran 1 test in 0.01s\nOK"),
+            }
+            seen: list[str] = []
+
+            def fake_run_cmd(argv: list[str], cwd: Path, **kwargs: object) -> check_runner.CmdOutcome:
+                name = argv[-1]
+                seen.append(name)
+                return outcomes[name]
+
+            with (
+                mock.patch.object(check_runner.os, "cpu_count", return_value=1),
+                mock.patch.object(check_runner, "_run_cmd", side_effect=fake_run_cmd),
+            ):
+                failed = check_runner._check_self_test(root)
+        self.assertEqual(seen, ["test_mod_0.py", "test_mod_1.py", "test_mod_2.py"])
+        self.assertEqual(failed.status, "FAIL")
+        self.assertIn("test_mod_0.py: unittest reported no test-count summary", failed.detail)
+        self.assertIn("test_mod_1.py: exit 1", failed.detail)
+        self.assertTrue(any("boom_second" in line for line in failed.lines), failed.lines)
+
     def test_eol_check_flags_crlf_tracked_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -457,6 +503,46 @@ class CheckRunnerTests(unittest.TestCase):
         rc_human, human, _ = _capture_main([], checks=(spec,))
         self.assertEqual(rc_human, 2)
         self.assertIn("GATE: FAIL", human)
+
+    def test_read_temp_output_bounds_oversized_file_with_head_tail_elision(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "big.txt"
+            payload = ("HEAD-" * 10) + ("M" * 400) + ("-TAIL" * 10)
+            out_file.write_text(payload, encoding="utf-8", newline="\n")
+            captured = proc_lib.read_temp_output(out_file, max_bytes=100)
+        self.assertTrue(captured.startswith("HEAD-"))
+        self.assertTrue(captured.endswith("-TAIL"))
+        self.assertIn("400 byte(s) elided", captured)
+        self.assertLess(len(captured), len(payload))
+
+    def test_stage_working_tree_rejects_realpath_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            dest = base / "stage"
+            outside = base / "outside.txt"
+            repo.mkdir()
+            outside.write_text("secret\n", encoding="utf-8", newline="\n")
+            (repo / "link.txt").write_text("placeholder\n", encoding="utf-8", newline="\n")
+
+            real_realpath = proc_lib.os.path.realpath
+
+            def fake_realpath(path: object) -> str:
+                if Path(str(path)).name == "link.txt":
+                    return real_realpath(outside)
+                return real_realpath(path)
+
+            with (
+                mock.patch.object(
+                    proc_lib, "working_tree_files", return_value=(["link.txt"], None)
+                ),
+                mock.patch.object(proc_lib.os.path, "realpath", side_effect=fake_realpath),
+            ):
+                err = proc_lib.stage_working_tree(repo, dest)
+        self.assertIsNotNone(err)
+        self.assertIn("escapes repository root", err or "")
 
 
 if __name__ == "__main__":

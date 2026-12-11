@@ -37,8 +37,23 @@ class HygieneTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _init_git_repo(root)
+            # Build mirror hostnames dynamically so this test file itself stays clean
+            # under lockfile-hygiene without a blanket .harness/tests/ exemption.
+            azure_host = "dev." + "azure.com"
+            vs_host = "visualstudio" + ".com"
+            ms_host = "microsoft" + ".io"
+            proxy_host = "package" + "feedproxy"
             (root / "README.md").write_text(
-                "mirror: https://pkgs.dev.azure.com/org/_packaging/feed\n",
+                f"mirror1: https://pkgs.{azure_host}/org/_packaging/feed\n"
+                f"mirror2: https://org.{vs_host}/_packaging/feed\n"
+                f"mirror3: https://feed.{ms_host}/simple\n"
+                f"mirror4: https://{proxy_host}.internal/npm\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (root / ".harness" / "tests").mkdir(parents=True)
+            (root / ".harness" / "tests" / "leaked_mirror.py").write_text(
+                f"URL = 'https://{azure_host}/internal'\n",
                 encoding="utf-8",
                 newline="\n",
             )
@@ -52,7 +67,11 @@ class HygieneTests(unittest.TestCase):
             failed = check_runner._check_lockfile_hygiene(root)
         self.assertEqual(failed.status, "FAIL")
         joined = "\n".join(failed.lines)
-        self.assertIn("pkgs.dev.azure.com", joined)
+        self.assertIn(azure_host, joined)
+        self.assertIn(vs_host, joined)
+        self.assertIn(ms_host, joined)
+        self.assertIn(proxy_host, joined)
+        self.assertIn(".harness/tests/leaked_mirror.py:1:", joined)
         self.assertIn("banned sha1- integrity entry", joined)
 
     def test_lockfile_hygiene_allows_sha1_mention_in_prose_docs(self) -> None:

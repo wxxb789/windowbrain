@@ -22,7 +22,7 @@ GITLEAKS_CONFIG_NAME = ".gitleaks.toml"
 GITLEAKS_TIMEOUT_SECS = 300.0
 
 CORPORATE_MIRROR_RE = re.compile(
-    r"microsoft\.io|pkgs\.visualstudio\.com|pkgs\.dev\.azure\.com|packagefeedproxy",
+    r"visualstudio\.com|dev\.azure\.com|microsoft\.io|packagefeedproxy",
     re.IGNORECASE,
 )
 SHA1_INTEGRITY_RE = re.compile(r"sha1-")
@@ -158,11 +158,9 @@ def _is_lockfile(rel: str) -> bool:
 
 
 def _is_hygiene_exempt_file(rel: str) -> bool:
-    """Exclude harness tests and the hygiene module itself from mirror-pattern scanning."""
+    """Exclude only the hygiene module itself where CORPORATE_MIRROR_RE is defined."""
     normalized = rel.replace("\\", "/")
-    return normalized == ".harness/lib/hygiene.py" or normalized.startswith(
-        ".harness/tests/"
-    )
+    return normalized == ".harness/lib/hygiene.py"
 
 
 def run_lockfile_hygiene(root: Path, result_cls: Any) -> Any:

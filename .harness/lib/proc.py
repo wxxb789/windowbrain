@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 MAX_LINES_PER_CHECK = 25
+MAX_CAPTURE_BYTES = 1024 * 1024
 DEFAULT_CMD_TIMEOUT_SECS = 300.0
 WAIT_POLL_INTERVAL_SECS = 0.25
 GIT_TIMEOUT_SECS = 120.0
@@ -78,8 +79,20 @@ def terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
-def read_temp_output(path: Path) -> str:
-    return path.read_text(encoding="utf-8", errors="replace")
+def read_temp_output(path: Path, *, max_bytes: int = MAX_CAPTURE_BYTES) -> str:
+    size = path.stat().st_size
+    if size <= max_bytes:
+        return path.read_text(encoding="utf-8", errors="replace")
+    head_bytes = max_bytes // 2
+    tail_bytes = max_bytes - head_bytes
+    omitted = size - max_bytes
+    with path.open("rb") as fh:
+        head = fh.read(head_bytes)
+        fh.seek(size - tail_bytes)
+        tail = fh.read(tail_bytes)
+    head_text = head.decode("utf-8", errors="replace")
+    tail_text = tail.decode("utf-8", errors="replace")
+    return f"{head_text}\n... ({omitted} byte(s) elided) ...\n{tail_text}"
 
 
 def wait_for_process(
@@ -252,9 +265,12 @@ def stage_working_tree(root: Path, dest: Path) -> str | None:
         return err
     if not files:
         return "working tree returned 0 files (empty instrument)"
+    root_real = Path(os.path.realpath(root))
     dest.mkdir(parents=True, exist_ok=True)
     for rel in files:
         src = Path(os.path.realpath(root / rel))
+        if not src.is_relative_to(root_real):
+            return f"path escapes repository root via link/reparse point: {rel}"
         if src.is_file():
             _link_or_copy(src, dest / rel)
     return None

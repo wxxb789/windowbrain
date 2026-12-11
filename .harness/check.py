@@ -149,7 +149,7 @@ def _check_self_test(root: Path) -> CheckResult:
 
     workers = min(len(test_files), max(1, os.cpu_count() or 2))
     if workers == 1:
-        results = [_run_test_file(root, tests_dir, test_files[0])]
+        results = [_run_test_file(root, tests_dir, tf) for tf in test_files]
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
@@ -158,13 +158,19 @@ def _check_self_test(root: Path) -> CheckResult:
             results = [future.result() for future in futures]
 
     total_tests = 0
+    setup_error = False
+    skip_details: list[str] = []
     failed_details: list[str] = []
     failed_lines: list[str] = []
     for name, outcome in results:
         if outcome.setup_error:
-            return CheckResult("FAIL", outcome.stderr, setup_error=True)
+            setup_error = True
+            failed_details.append(f"{name}: {outcome.stderr}")
+            failed_lines.extend(_failure_lines(outcome, tail=True))
+            continue
         if outcome.returncode is None:
-            return CheckResult("SKIP", outcome.stderr)
+            skip_details.append(f"{name}: {outcome.stderr}")
+            continue
         lines = normalize_lines(f"{outcome.stdout}\n{outcome.stderr}")
         if outcome.returncode != 0:
             failed_details.append(f"{name}: {exit_detail(outcome)}")
@@ -175,18 +181,16 @@ def _check_self_test(root: Path) -> CheckResult:
             None,
         )
         if match is None:
-            return CheckResult(
-                "FAIL",
-                f"{name}: unittest reported no test-count summary (empty instrument)",
-                _failure_lines(outcome, tail=True),
+            failed_details.append(
+                f"{name}: unittest reported no test-count summary (empty instrument)"
             )
+            failed_lines.extend(_failure_lines(outcome, tail=True))
+            continue
         count = int(match.group(1))
         if count == 0:
-            return CheckResult(
-                "FAIL",
-                f"{name}: unittest ran 0 tests (empty instrument)",
-                _failure_lines(outcome, tail=True),
-            )
+            failed_details.append(f"{name}: unittest ran 0 tests (empty instrument)")
+            failed_lines.extend(_failure_lines(outcome, tail=True))
+            continue
         total_tests += count
 
     if failed_details:
@@ -194,7 +198,10 @@ def _check_self_test(root: Path) -> CheckResult:
             "FAIL",
             "; ".join(failed_details),
             tuple(failed_lines[-MAX_LINES_PER_CHECK:]),
+            setup_error=setup_error,
         )
+    if skip_details:
+        return CheckResult("SKIP", "; ".join(skip_details))
     if total_tests == 0:
         return CheckResult("FAIL", "unittest ran 0 tests (empty instrument)")
     return CheckResult(
