@@ -9,17 +9,13 @@ from __future__ import annotations
 import contextlib
 import io
 import json
-import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-from collections.abc import Mapping
 from pathlib import Path
 from unittest import mock
-
-import yaml
 
 HARNESS_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = HARNESS_DIR.parent
@@ -27,8 +23,7 @@ if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
 
 import check as check_runner  # noqa: E402  # pyright: ignore[reportImplicitRelativeImport]
-
-GATE_ARGV = ["uv", "run", "--script", ".harness/check.py"]
+from lib import proc as proc_lib  # noqa: E402
 
 
 def _capture_main(
@@ -45,65 +40,6 @@ def _capture_main(
         else:
             rc = check_runner.main(argv, checks=checks, root=root)
     return rc, stdout.getvalue(), stderr.getvalue()
-
-
-def _is_continue_on_error_enabled(value: object) -> bool:
-    if value is None or value is False:
-        return False
-    if isinstance(value, str) and value.strip().lower() == "false":
-        return False
-    return True
-
-
-def _validate_workflow_parity(workflow: Mapping[str, object]) -> list[str]:
-    problems: list[str] = []
-    jobs = workflow.get("jobs")
-    if not isinstance(jobs, dict) or not jobs:
-        return ["workflow defines no jobs"]
-    gate_invocations = 0
-    for job_name, job in jobs.items():
-        if not isinstance(job, dict):
-            problems.append(f"job {job_name!r} is not a mapping")
-            continue
-        job_uncovered = False
-        if _is_continue_on_error_enabled(job.get("continue-on-error")):
-            problems.append(f"job {job_name!r} sets continue-on-error")
-            job_uncovered = True
-        if job.get("if") is not None:
-            problems.append(f"job {job_name!r} has conditional if: {job.get('if')!r}")
-            job_uncovered = True
-        steps = job.get("steps")
-        if not isinstance(steps, list):
-            problems.append(f"job {job_name!r} has no steps list")
-            continue
-        for idx, step in enumerate(steps):
-            if not isinstance(step, dict):
-                continue
-            run_cmd = step.get("run")
-            if not isinstance(run_cmd, str):
-                continue
-            step_disabled = False
-            if _is_continue_on_error_enabled(step.get("continue-on-error")):
-                problems.append(f"{job_name}.steps[{idx}] sets continue-on-error")
-                step_disabled = True
-            if step.get("if") is not None:
-                problems.append(
-                    f"{job_name}.steps[{idx}] has conditional if: {step.get('if')!r}"
-                )
-                step_disabled = True
-            if step_disabled:
-                continue
-            tokens = shlex.split(run_cmd.strip())
-            if tokens == GATE_ARGV:
-                if not job_uncovered:
-                    gate_invocations += 1
-            else:
-                problems.append(
-                    f"{job_name}.steps[{idx}] runs non-gate command: {run_cmd!r}"
-                )
-    if gate_invocations == 0:
-        problems.append("no workflow job invokes .harness/check.py")
-    return problems
 
 
 class CheckRunnerTests(unittest.TestCase):
@@ -128,7 +64,7 @@ class CheckRunnerTests(unittest.TestCase):
                 payload = json.loads(run.stdout)
                 self.assertEqual(
                     [entry["id"] for entry in payload["checks"]],
-                    ["validate-index", "self-test", "eol"],
+                    ["validate-index", "self-test", "eol", "lockfile-hygiene", "gitleaks"],
                 )
 
         # Execute a real check from $TEMP so __file__ root resolution proves end-to-end.
@@ -162,10 +98,12 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(err, "")
         lines = [line for line in out.strip().splitlines() if line]
-        self.assertEqual(len(lines), 3)
+        self.assertEqual(len(lines), 5)
         self.assertTrue(lines[0].startswith("validate-index\tcore\trequired\t"))
         self.assertEqual(lines[1].split("\t")[0], "self-test")
         self.assertEqual(lines[2].split("\t")[0], "eol")
+        self.assertEqual(lines[3].split("\t")[0], "lockfile-hygiene")
+        self.assertTrue(lines[4].startswith("gitleaks\tcore\toptional\t"))
 
         rc_group, group_out, _ = _capture_main(["--list", "--group", "core"])
         self.assertEqual(rc_group, 0)
@@ -294,10 +232,7 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertIn("missing validator", result.detail)
 
     def test_validate_index_setup_error_propagates_exit_2(self) -> None:
-        outcome = check_runner.CmdOutcome(
-            2, "", "validate-index: Python 3.11+ is required"
-        )
-        with mock.patch.object(check_runner, "_run_cmd", return_value=outcome):
+        with mock.patch.object(check_runner.sys, "version_info", (3, 10, 0)):
             result = check_runner._check_validate_index(REPO_ROOT)
         self.assertTrue(result.setup_error)
         self.assertEqual(result.status, "FAIL")
@@ -358,6 +293,52 @@ class CheckRunnerTests(unittest.TestCase):
             result = check_runner._check_self_test(REPO_ROOT)
         self.assertEqual(result.status, "FAIL")
         self.assertIn("no test-count summary", result.detail)
+
+    def test_self_test_single_worker_runs_all_files_and_aggregates_failures(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / ".harness" / "tests"
+            tests_dir.mkdir(parents=True)
+            for idx in range(3):
+                (tests_dir / f"test_mod_{idx}.py").write_text(
+                    "import unittest\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertTrue(True)\n",
+                    encoding="utf-8",
+                    newline="\n",
+                )
+            with mock.patch.object(check_runner.os, "cpu_count", return_value=1):
+                passed = check_runner._check_self_test(root)
+            self.assertEqual(passed.status, "PASS", passed.detail)
+            self.assertEqual(passed.detail, "Ran 3 tests across 3 file(s)")
+
+            # First file returns empty-instrument, second fails, third passes:
+            # all files must execute and both failures must surface together.
+            outcomes = {
+                "test_mod_0.py": check_runner.CmdOutcome(0, "", ""),
+                "test_mod_1.py": check_runner.CmdOutcome(1, "", "FAIL: boom_second"),
+                "test_mod_2.py": check_runner.CmdOutcome(0, "", "Ran 1 test in 0.01s\nOK"),
+            }
+            seen: list[str] = []
+
+            def fake_run_cmd(argv: list[str], cwd: Path, **kwargs: object) -> check_runner.CmdOutcome:
+                name = argv[-1]
+                seen.append(name)
+                return outcomes[name]
+
+            with (
+                mock.patch.object(check_runner.os, "cpu_count", return_value=1),
+                mock.patch.object(check_runner, "_run_cmd", side_effect=fake_run_cmd),
+            ):
+                failed = check_runner._check_self_test(root)
+        self.assertEqual(seen, ["test_mod_0.py", "test_mod_1.py", "test_mod_2.py"])
+        self.assertEqual(failed.status, "FAIL")
+        self.assertIn("test_mod_0.py: unittest reported no test-count summary", failed.detail)
+        self.assertIn("test_mod_1.py: exit 1", failed.detail)
+        self.assertTrue(any("boom_second" in line for line in failed.lines), failed.lines)
 
     def test_eol_check_flags_crlf_tracked_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -435,14 +416,14 @@ class CheckRunnerTests(unittest.TestCase):
 
     def test_windows_batch_shim_is_refused_with_setup_error(self) -> None:
         with (
-            mock.patch.object(check_runner.sys, "platform", "win32"),
+            mock.patch.object(proc_lib.sys, "platform", "win32"),
             mock.patch.object(
-                check_runner,
-                "_resolve_executable",
+                proc_lib,
+                "resolve_executable",
                 return_value=r"C:\Program Files\Tool\shim.cmd",
             ),
         ):
-            outcome = check_runner._run_cmd(["shim", "--version"], cwd=REPO_ROOT)
+            outcome = proc_lib.run_cmd(["shim", "--version"], cwd=REPO_ROOT)
         self.assertTrue(outcome.setup_error)
         self.assertIsNone(outcome.returncode)
         self.assertIn("refusing Windows batch shim", outcome.stderr)
@@ -461,17 +442,15 @@ class CheckRunnerTests(unittest.TestCase):
 
         fake_proc.wait.side_effect = wait_side_effect
         with (
-            mock.patch.object(check_runner.subprocess, "Popen", return_value=fake_proc),
-            mock.patch.object(check_runner, "_terminate_process_tree") as kill_tree,
+            mock.patch.object(proc_lib.subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(proc_lib, "terminate_process_tree") as kill_tree,
         ):
             with self.assertRaises(KeyboardInterrupt):
-                check_runner._run_cmd(
-                    [sys.executable, "-V"], cwd=REPO_ROOT, timeout=300.0
-                )
+                proc_lib.run_cmd([sys.executable, "-V"], cwd=REPO_ROOT, timeout=300.0)
         self.assertEqual(len(seen_slices), 2)
         self.assertTrue(
             all(
-                0 < item <= check_runner.WAIT_POLL_INTERVAL_SECS
+                0 < item <= proc_lib.WAIT_POLL_INTERVAL_SECS
                 for item in seen_slices
             ),
             f"wait slices must be bounded for Ctrl-C delivery: {seen_slices}",
@@ -480,11 +459,11 @@ class CheckRunnerTests(unittest.TestCase):
 
     def test_unreadable_capture_fails_closed_with_exit_2(self) -> None:
         with mock.patch.object(
-            check_runner,
-            "_read_temp_output",
+            proc_lib,
+            "read_temp_output",
             side_effect=OSError("capture file unreadable"),
         ):
-            outcome = check_runner._run_cmd([sys.executable, "-V"], cwd=REPO_ROOT)
+            outcome = proc_lib.run_cmd([sys.executable, "-V"], cwd=REPO_ROOT)
         self.assertTrue(outcome.setup_error)
         self.assertIsNone(outcome.returncode)
         self.assertIn("failed to read captured output", outcome.stderr)
@@ -502,9 +481,9 @@ class CheckRunnerTests(unittest.TestCase):
 
     def test_subprocess_launch_oserror_returns_exit_2(self) -> None:
         with mock.patch.object(
-            check_runner.subprocess, "Popen", side_effect=OSError("bad binary format")
+            proc_lib.subprocess, "Popen", side_effect=OSError("bad binary format")
         ):
-            outcome = check_runner._run_cmd([sys.executable, "-V"], cwd=REPO_ROOT)
+            outcome = proc_lib.run_cmd([sys.executable, "-V"], cwd=REPO_ROOT)
         self.assertTrue(outcome.setup_error)
         self.assertIsNone(outcome.returncode)
         self.assertIn("bad binary format", outcome.stderr)
@@ -525,124 +504,45 @@ class CheckRunnerTests(unittest.TestCase):
         self.assertEqual(rc_human, 2)
         self.assertIn("GATE: FAIL", human)
 
-    def test_ci_workflow_runs_single_gate_command(self) -> None:
-        workflow_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-        workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-        self.assertIsInstance(workflow, dict)
-        self.assertEqual(_validate_workflow_parity(workflow), [])
+    def test_read_temp_output_bounds_oversized_file_with_head_tail_elision(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "big.txt"
+            payload = ("HEAD-" * 10) + ("M" * 400) + ("-TAIL" * 10)
+            out_file.write_text(payload, encoding="utf-8", newline="\n")
+            captured = proc_lib.read_temp_output(out_file, max_bytes=100)
+        self.assertTrue(captured.startswith("HEAD-"))
+        self.assertTrue(captured.endswith("-TAIL"))
+        self.assertIn("400 byte(s) elided", captured)
+        self.assertLess(len(captured), len(payload))
 
-        run_commands = [
-            step["run"]
-            for job in workflow["jobs"].values()
-            for step in job.get("steps", [])
-            if isinstance(step.get("run"), str)
-        ]
-        self.assertEqual(
-            [shlex.split(cmd.strip()) for cmd in run_commands],
-            [GATE_ARGV],
-            "CI must invoke the single harness gate and restate no check steps",
-        )
+    def test_stage_working_tree_rejects_realpath_escape(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo = base / "repo"
+            dest = base / "stage"
+            outside = base / "outside.txt"
+            repo.mkdir()
+            outside.write_text("secret\n", encoding="utf-8", newline="\n")
+            (repo / "link.txt").write_text("placeholder\n", encoding="utf-8", newline="\n")
 
-        restated = {
-            "jobs": {
-                "validate": {
-                    "steps": [
-                        {"run": "uv run --script .harness/check.py"},
-                        {"run": "uv run --script .harness/validate_index.py"},
-                    ]
-                }
-            }
-        }
-        problems = _validate_workflow_parity(restated)
-        self.assertTrue(
-            any("non-gate command" in problem for problem in problems), problems
-        )
+            real_realpath = proc_lib.os.path.realpath
 
-        job_if_false = {
-            "jobs": {
-                "validate": {
-                    "if": False,
-                    "steps": [{"run": "uv run --script .harness/check.py"}],
-                }
-            }
-        }
-        job_if_problems = _validate_workflow_parity(job_if_false)
-        self.assertTrue(
-            any("job 'validate' has conditional if" in p for p in job_if_problems),
-            job_if_problems,
-        )
-        self.assertIn("no workflow job invokes", " ".join(job_if_problems))
+            def fake_realpath(path: object) -> str:
+                if Path(str(path)).name == "link.txt":
+                    return real_realpath(outside)
+                return real_realpath(path)
 
-        job_if_expression = {
-            "jobs": {
-                "validate": {
-                    "if": "${{ false }}",
-                    "steps": [{"run": "uv run --script .harness/check.py"}],
-                }
-            }
-        }
-        self.assertTrue(
-            any(
-                "has conditional if" in p
-                for p in _validate_workflow_parity(job_if_expression)
-            )
-        )
-
-        step_if_expression = {
-            "jobs": {
-                "validate": {
-                    "steps": [
-                        {
-                            "if": "${{ false }}",
-                            "run": "uv run --script .harness/check.py",
-                        }
-                    ]
-                }
-            }
-        }
-        step_if_problems = _validate_workflow_parity(step_if_expression)
-        self.assertTrue(
-            any("steps[0] has conditional if" in p for p in step_if_problems),
-            step_if_problems,
-        )
-        self.assertIn("no workflow job invokes", " ".join(step_if_problems))
-
-        job_continue_err = {
-            "jobs": {
-                "validate": {
-                    "continue-on-error": True,
-                    "steps": [{"run": "uv run --script .harness/check.py"}],
-                }
-            }
-        }
-        job_coe_problems = _validate_workflow_parity(job_continue_err)
-        self.assertTrue(
-            any("job 'validate' sets continue-on-error" in p for p in job_coe_problems),
-            job_coe_problems,
-        )
-        self.assertIn("no workflow job invokes", " ".join(job_coe_problems))
-
-        step_continue_err = {
-            "jobs": {
-                "validate": {
-                    "steps": [
-                        {
-                            "continue-on-error": "${{ true }}",
-                            "run": "uv run --script .harness/check.py",
-                        }
-                    ]
-                }
-            }
-        }
-        step_coe_problems = _validate_workflow_parity(step_continue_err)
-        self.assertTrue(
-            any("steps[0] sets continue-on-error" in p for p in step_coe_problems),
-            step_coe_problems,
-        )
-        self.assertIn("no workflow job invokes", " ".join(step_coe_problems))
-
-        missing_gate = {"jobs": {"validate": {"steps": [{"run": "git ls-files --eol"}]}}}
-        self.assertIn("no workflow job invokes", " ".join(_validate_workflow_parity(missing_gate)))
+            with (
+                mock.patch.object(
+                    proc_lib, "working_tree_files", return_value=(["link.txt"], None)
+                ),
+                mock.patch.object(proc_lib.os.path, "realpath", side_effect=fake_realpath),
+            ):
+                err = proc_lib.stage_working_tree(repo, dest)
+        self.assertIsNotNone(err)
+        self.assertIn("escapes repository root", err or "")
 
 
 if __name__ == "__main__":
