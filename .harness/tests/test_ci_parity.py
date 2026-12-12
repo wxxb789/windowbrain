@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 import shlex
 import unittest
@@ -27,6 +28,60 @@ def _is_gitleaks_install_step(step: Mapping[str, object]) -> bool:
     name = str(step.get("name", "")).lower()
     run_cmd = str(step.get("run", ""))
     return "gitleaks" in name and "sha256sum" in run_cmd and "gitleaks" in run_cmd
+
+
+def _trigger_names(workflow: Mapping[str, object]) -> set[str]:
+    # PyYAML resolves a bare `on:` key to True under YAML 1.1 rules.
+    triggers = workflow.get("on", workflow.get(True))
+    if isinstance(triggers, str):
+        return {triggers}
+    if isinstance(triggers, list):
+        return {str(item) for item in triggers}
+    if isinstance(triggers, Mapping):
+        return {str(key) for key in triggers}
+    return set()
+
+
+def _is_unconditional_cancel(value: object) -> bool:
+    if value is True:
+        return True
+    return isinstance(value, str) and value.strip().lower() == "true"
+
+
+def validate_workflow_hygiene(workflow: Mapping[str, object]) -> list[str]:
+    problems: list[str] = []
+    if workflow.get("permissions") != {"contents": "read"}:
+        problems.append(
+            "top-level permissions must be contents: read, found "
+            f"{workflow.get('permissions')!r}"
+        )
+    if "workflow_dispatch" not in _trigger_names(workflow):
+        problems.append("missing workflow_dispatch trigger")
+    concurrency = workflow.get("concurrency")
+    if not isinstance(concurrency, Mapping):
+        problems.append("workflow declares no concurrency group")
+    else:
+        group = concurrency.get("group")
+        if not isinstance(group, str) or not group.strip():
+            problems.append("concurrency group is empty")
+        if _is_unconditional_cancel(concurrency.get("cancel-in-progress")):
+            problems.append("concurrency cancel-in-progress is unconditional")
+    jobs = workflow.get("jobs")
+    if isinstance(jobs, Mapping):
+        for job_name, job in jobs.items():
+            if not isinstance(job, Mapping):
+                continue
+            timeout = job.get("timeout-minutes")
+            timeout_ok = (
+                isinstance(timeout, int)
+                and not isinstance(timeout, bool)
+                and timeout > 0
+            )
+            if not timeout_ok:
+                problems.append(
+                    f"job {job_name!r} lacks a positive integer timeout-minutes"
+                )
+    return problems
 
 
 def validate_workflow_parity(workflow: Mapping[str, object]) -> list[str]:
@@ -116,6 +171,71 @@ class CiParityTests(unittest.TestCase):
             [GATE_ARGV],
             "CI must invoke the single harness gate and restate no check steps",
         )
+
+    def test_workflow_hygiene_invariants(self) -> None:
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        workflow_files = sorted(workflows_dir.glob("*.yml")) + sorted(
+            workflows_dir.glob("*.yaml")
+        )
+        self.assertTrue(workflow_files, "expected at least one workflow file")
+        for workflow_path in workflow_files:
+            with self.subTest(workflow=workflow_path.name):
+                workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+                self.assertEqual(validate_workflow_hygiene(workflow), [])
+
+    def test_hygiene_mutations_fail(self) -> None:
+        valid: dict[str, object] = {
+            "on": {"push": None, "workflow_dispatch": None},
+            "permissions": {"contents": "read"},
+            "concurrency": {
+                "group": "ci-${{ github.ref }}",
+                "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+            },
+            "jobs": {
+                "validate": {
+                    "timeout-minutes": 5,
+                    "steps": [{"run": "uv run --script .harness/check.py"}],
+                }
+            },
+        }
+        self.assertEqual(validate_workflow_hygiene(valid), [])
+
+        def variant(**overrides: object) -> dict[str, object]:
+            merged = copy.deepcopy(valid)
+            merged.update(overrides)
+            return merged
+
+        for overrides, expected in (
+            ({"permissions": {"contents": "write"}}, "top-level permissions"),
+            ({"on": {"push": None}}, "workflow_dispatch"),
+            ({"concurrency": None}, "no concurrency group"),
+            ({"concurrency": {"group": "", "cancel-in-progress": False}}, "group is empty"),
+            (
+                {"concurrency": {"group": "ci", "cancel-in-progress": True}},
+                "cancel-in-progress is unconditional",
+            ),
+            (
+                {"concurrency": {"group": "ci", "cancel-in-progress": "true"}},
+                "cancel-in-progress is unconditional",
+            ),
+            (
+                {"jobs": {"validate": {"steps": [{"run": "true"}]}}},
+                "timeout-minutes",
+            ),
+            (
+                {"jobs": {"validate": {"timeout-minutes": 0, "steps": []}}},
+                "timeout-minutes",
+            ),
+            (
+                {"jobs": {"validate": {"timeout-minutes": "5", "steps": []}}},
+                "timeout-minutes",
+            ),
+        ):
+            problems = validate_workflow_hygiene(variant(**overrides))
+            self.assertTrue(
+                any(expected in problem for problem in problems),
+                (overrides, problems),
+            )
 
     def test_mutations_fail_parity_and_sha_pinning(self) -> None:
         unpinned = {

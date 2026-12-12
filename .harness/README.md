@@ -56,9 +56,11 @@ is bounded to 25 lines/check and 120 total; timing is slowest-first.
 ## CI
 
 `.github/workflows/ci.yml` runs `uv run --script .harness/check.py` on
-`ubuntu-latest` (with pinned SHA actions and pinned `gitleaks`). The CI-parity
-test in `.harness/tests/test_ci_parity.py` parses workflow YAML and asserts
-single-gate invocation and 100% 40-char SHA-pinned `uses:`.
+`ubuntu-latest` (with pinned SHA actions, a cached `uv`, and a pinned
+`gitleaks`). The CI-parity test in `.harness/tests/test_ci_parity.py` parses
+workflow YAML and asserts single-gate invocation, 100% 40-char SHA-pinned
+`uses:`, top-level `contents: read`, a positive `timeout-minutes:` per job, a
+`concurrency` group, and a `workflow_dispatch:` trigger.
 
 ## Platform notes
 

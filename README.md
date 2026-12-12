@@ -56,6 +56,7 @@ windowbrain/
 ├── AGENTS.md                 # Repo authoring & sanitization rules (AI-agent-facing)
 ├── .harness/                 # Repo-dev gate, validator, tests (PEP 723 deps, not consumer runtime)
 ├── .github/workflows/ci.yml  # CI: single .harness/check.py gate
+├── .github/dependabot.yml    # Weekly grouped action updates
 ├── templates/
 │   └── CHECK_TEMPLATE.md     # Standard schema for adding a check
 └── checks/
