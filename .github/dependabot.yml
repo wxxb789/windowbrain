@@ -1,0 +1,12 @@
+# One grouped weekly proposal for the SHA-pinned workflow actions; every bump
+# still has to pass the `.harness/` gate like any other change.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"

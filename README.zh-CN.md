@@ -56,6 +56,7 @@ windowbrain/
 ├── AGENTS.md                 # 仓库维护与脱敏规范（纯面向 AI Agent，en-US）
 ├── .harness/                 # 仓库开发用门禁、校验器与测试（PEP 723 依赖，非消费者运行时）
 ├── .github/workflows/ci.yml  # CI：单一 .harness/check.py 门禁
+├── .github/dependabot.yml    # 每周分组的 Action 更新
 ├── templates/
 │   └── CHECK_TEMPLATE.md     # 新增 Check 的标准模板
 └── checks/
