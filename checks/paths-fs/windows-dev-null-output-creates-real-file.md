@@ -40,7 +40,14 @@ $devNullArtifacts = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Force
     Select-Object -First 20 FullName, @{ Name = 'SizeMB'; Expression = { [math]::Round($_.Length / 1MB, 2) } })
 
 # 2. Scan tracked scripts, workflows, Makefiles, and Go/Rust/C build wrappers for -o /dev/null
-$textFiles = @(& git -C $repoRoot ls-files '*.sh' '*.ps1' '*.psm1' '*.py' '*.yml' '*.yaml' 'Makefile' '*.mk' 'Justfile' '*.json' |
+$psi = New-Object Diagnostics.ProcessStartInfo 'git', ('-C "' + $repoRoot.Replace('"', '\"') + '" ls-files -z -- "*.sh" "*.ps1" "*.psm1" "*.py" "*.yml" "*.yaml" "Makefile" "*.mk" "Justfile" "*.json"')
+$psi.RedirectStandardOutput = $true
+$psi.UseShellExecute = $false
+$psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+$proc = [Diagnostics.Process]::Start($psi)
+$rawLs = $proc.StandardOutput.ReadToEnd()
+$proc.WaitForExit()
+$textFiles = @($rawLs -split "`0" | Where-Object { $_ -ne '' } |
     ForEach-Object { Join-Path $repoRoot $_ } |
     Where-Object { Test-Path -LiteralPath $_ })
 

@@ -71,15 +71,48 @@ $recentFastFail = @(Get-WinEvent -FilterHashtable @{
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 $unguardedFfi = @()
 if ($LASTEXITCODE -eq 0 -and $repoRoot) {
-    $rsFiles = @(& git -C $repoRoot ls-files '*.rs' |
-        ForEach-Object { Join-Path $repoRoot $_ } |
-        Where-Object { Test-Path -LiteralPath $_ })
-    foreach ($f in $rsFiles) {
+    $psi = New-Object Diagnostics.ProcessStartInfo 'git', ('-C "' + $repoRoot.Replace('"', '\"') + '" ls-files -z -- "*.rs"')
+    $psi.RedirectStandardOutput = $true
+    $psi.UseShellExecute = $false
+    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $proc = [Diagnostics.Process]::Start($psi)
+    $rawLs = $proc.StandardOutput.ReadToEnd()
+    $proc.WaitForExit()
+    $rsRelFiles = @($rawLs -split "`0" | Where-Object { $_ -ne '' })
+    foreach ($rel in $rsRelFiles) {
+        $f = Join-Path $repoRoot $rel
+        if (-not (Test-Path -LiteralPath $f)) { continue }
         $text = [IO.File]::ReadAllText($f)
-        if ($text -match 'extern\s+"(?:system|C)"\s+fn\b' -and $text -notmatch 'catch_unwind') {
-            $hits = @(Select-String -LiteralPath $f -Pattern 'extern\s+"(?:system|C)"\s+fn\b' |
-                Select-Object -First 5 Path, LineNumber, Line)
-            $unguardedFfi += $hits
+        # Strip comments and string literals before scanning callback bodies so comments/imports cannot mask unguarded functions
+        $masked = [regex]::Replace($text, '(?s)/\*.*?\*/|//[^\r\n]*|"(?:\\.|[^"\\])*"', { param($m) [regex]::Replace($m.Value, '[^\r\n]', ' ') })
+        foreach ($fnMatch in [regex]::Matches($text, '\bextern\s+"(?:system|C)"\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)')) {
+            if ($masked[$fnMatch.Index] -eq ' ') { continue } # match was inside a comment or string literal
+            $braceStart = -1
+            for ($idx = $fnMatch.Index + $fnMatch.Length; $idx -lt $masked.Length; $idx++) {
+                $ch = $masked[$idx]
+                if ($ch -eq '{') { $braceStart = $idx; break }
+                if ($ch -eq ';') { break } # extern declaration / type signature, not a callback definition
+            }
+            if ($braceStart -lt 0) { continue }
+            $depth = 0
+            $braceEnd = -1
+            for ($idx = $braceStart; $idx -lt $masked.Length; $idx++) {
+                if ($masked[$idx] -eq '{') { $depth++ }
+                elseif ($masked[$idx] -eq '}') {
+                    $depth--
+                    if ($depth -eq 0) { $braceEnd = $idx; break }
+                }
+            }
+            if ($braceEnd -lt 0) { continue }
+            $bodyMasked = $masked.Substring($braceStart, $braceEnd - $braceStart + 1)
+            if ($bodyMasked -notmatch '\bcatch_unwind\s*\(') {
+                $lineNum = ([regex]::Matches($text.Substring(0, $fnMatch.Index), "`n")).Count + 1
+                $unguardedFfi += [PSCustomObject]@{
+                    Path       = $rel.Replace('\', '/')
+                    Function   = $fnMatch.Groups[1].Value
+                    LineNumber = $lineNum
+                }
+            }
         }
     }
 }

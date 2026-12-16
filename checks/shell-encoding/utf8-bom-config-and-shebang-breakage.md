@@ -41,7 +41,14 @@ $extensions = @(
 $exactNames = @('.npmrc', '.gitignore', '.gitattributes', '.editorconfig', 'Makefile', 'Dockerfile', 'Justfile')
 
 $bomFiles = @()
-$trackedRel = @(& git -C $repoRoot ls-files)
+$psi = New-Object Diagnostics.ProcessStartInfo 'git', ('-C "' + $repoRoot.Replace('"', '\"') + '" ls-files -z')
+$psi.RedirectStandardOutput = $true
+$psi.UseShellExecute = $false
+$psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+$proc = [Diagnostics.Process]::Start($psi)
+$rawLs = $proc.StandardOutput.ReadToEnd()
+$proc.WaitForExit()
+$trackedRel = @($rawLs -split "`0" | Where-Object { $_ -ne '' })
 foreach ($rel in $trackedRel) {
     $path = Join-Path $repoRoot $rel
     if (-not (Test-Path -LiteralPath $path)) { continue }

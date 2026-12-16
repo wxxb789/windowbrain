@@ -52,7 +52,14 @@ if ($wslConf -match '(?ms)^\[automount\]\r?\n(.*?)(?=^\[|\z)' -and $Matches[1] -
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 $unsafeWslScripts = @()
 if ($LASTEXITCODE -eq 0 -and $repoRoot) {
-    $shRelFiles = @(& git -C $repoRoot ls-files '*.sh')
+    $psi = New-Object Diagnostics.ProcessStartInfo 'git', ('-C "' + $repoRoot.Replace('"', '\"') + '" ls-files -z -- "*.sh"')
+    $psi.RedirectStandardOutput = $true
+    $psi.UseShellExecute = $false
+    $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
+    $proc = [Diagnostics.Process]::Start($psi)
+    $rawLs = $proc.StandardOutput.ReadToEnd()
+    $proc.WaitForExit()
+    $shRelFiles = @($rawLs -split "`0" | Where-Object { $_ -ne '' })
     foreach ($rel in $shRelFiles) {
         $f = Join-Path $repoRoot $rel
         if (-not (Test-Path -LiteralPath $f)) { continue }
