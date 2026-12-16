@@ -75,6 +75,7 @@ $status = if ($devNullArtifacts.Count -gt 0 -or $offendingCalls.Count -gt 0) { '
 ```powershell
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 if ($LASTEXITCODE -ne 0 -or -not $repoRoot) { throw 'Run inside the target Git repository.' }
+$repoRootFull = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
 
 $artifacts = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
     Where-Object {
@@ -84,7 +85,8 @@ $artifacts = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Force -Error
     })
 
 foreach ($file in $artifacts) {
-    $rel = [IO.Path]::GetRelativePath($repoRoot, $file.FullName).Replace('\', '/')
+    $fullPath = [IO.Path]::GetFullPath($file.FullName)
+    $rel = $fullPath.Substring($repoRootFull.Length + 1).Replace('\', '/')
     & git -C $repoRoot ls-files --error-unmatch -- $rel 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0) {
         & git -C $repoRoot rm -- $rel

@@ -40,9 +40,11 @@ $extensions = @(
 )
 $exactNames = @('.npmrc', '.gitignore', '.gitattributes', '.editorconfig', 'Makefile', 'Dockerfile', 'Justfile')
 
-$tracked = @(& git -C $repoRoot ls-files | ForEach-Object { Join-Path $repoRoot $_ } | Where-Object { Test-Path -LiteralPath $_ })
 $bomFiles = @()
-foreach ($path in $tracked) {
+$trackedRel = @(& git -C $repoRoot ls-files)
+foreach ($rel in $trackedRel) {
+    $path = Join-Path $repoRoot $rel
+    if (-not (Test-Path -LiteralPath $path)) { continue }
     $name = [IO.Path]::GetFileName($path)
     $ext = [IO.Path]::GetExtension($path).ToLowerInvariant()
     if (($extensions -notcontains $ext) -and ($exactNames -notcontains $name)) { continue }
@@ -53,7 +55,7 @@ foreach ($path in $tracked) {
         $buf = New-Object byte[] 3
         $read = $fs.Read($buf, 0, 3)
         if ($read -eq 3 -and $buf[0] -eq 0xEF -and $buf[1] -eq 0xBB -and $buf[2] -eq 0xBF) {
-            $bomFiles += [IO.Path]::GetRelativePath($repoRoot, $path).Replace('\', '/')
+            $bomFiles += $rel.Replace('\', '/')
         }
     } finally {
         if ($null -ne $fs) { $fs.Dispose() }

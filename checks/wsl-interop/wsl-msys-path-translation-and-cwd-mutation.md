@@ -42,24 +42,27 @@ $roundTripWin = if ($cwdWsl) { (& wsl.exe -e wslpath -w $cwdWsl 2>$null | Out-St
 $wslPathOk = ($LASTEXITCODE -eq 0) -and [bool]$cwdWsl -and ($roundTripWin.TrimEnd('\') -ieq $cwdWin.TrimEnd('\'))
 
 # 2. Check WSL automount root prefix (detect custom /etc/wsl.conf root vs default /mnt/)
-$automountRoot = (& wsl.exe -e awk -F= '/^\[automount\]/{in_a=1;next}/^\[/{in_a=0}in_a&&$1~/^[[:space:]]*root[[:space:]]*$/{gsub(/[[:space:]]/,"",$2);print $2;exit}' /etc/wsl.conf 2>$null | Out-String).Trim()
-if (-not $automountRoot) { $automountRoot = '/mnt/' }
+$wslConf = (& wsl.exe -e sh -c 'test -r /etc/wsl.conf && cat /etc/wsl.conf || true' 2>$null | Out-String)
+$automountRoot = '/mnt/'
+if ($wslConf -match '(?ms)^\[automount\]\r?\n(.*?)(?=^\[|\z)' -and $Matches[1] -match '(?m)^\s*root\s*=\s*(\S+)') {
+    $automountRoot = $Matches[1].Trim()
+}
 
 # 3. Audit tracked shell scripts inside a Git repo for unsafe wsl.exe invocations (missing set -e or passing MSYS /<drive>/ paths)
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 $unsafeWslScripts = @()
 if ($LASTEXITCODE -eq 0 -and $repoRoot) {
-    $shFiles = @(& git -C $repoRoot ls-files '*.sh' |
-        ForEach-Object { Join-Path $repoRoot $_ } |
-        Where-Object { Test-Path -LiteralPath $_ })
-    foreach ($f in $shFiles) {
+    $shRelFiles = @(& git -C $repoRoot ls-files '*.sh')
+    foreach ($rel in $shRelFiles) {
+        $f = Join-Path $repoRoot $rel
+        if (-not (Test-Path -LiteralPath $f)) { continue }
         $lines = [IO.File]::ReadAllLines($f)
         for ($i = 0; $i -lt $lines.Length; $i++) {
             $line = $lines[$i]
             if ($line -match '^\s*#') { continue }
             if ($line -match '\bwsl(?:\.exe)?\b' -and $line -match '(?<!/mnt)/[a-zA-Z]/') {
                 $unsafeWslScripts += [PSCustomObject]@{
-                    Path       = [IO.Path]::GetRelativePath($repoRoot, $f).Replace('\', '/')
+                    Path       = $rel.Replace('\', '/')
                     LineNumber = $i + 1
                     Line       = $line.Trim()
                 }
@@ -94,8 +97,9 @@ $status = if ((-not $wslPathOk) -or $unsafeWslScripts.Count -gt 0) { 'FAIL' } el
 
 ```bash
 # Safe Git Bash -> WSL bridge: fail closed, translate dynamically, and isolate CWD with --cd /tmp and git -C
+# Disable MSYS2 argument conversion per-command so --cd /tmp is not rewritten to Windows %TEMP%
 win_src="$(cygpath -w "$SRC_REPO")"
-wsl.exe -d Ubuntu-24.04 --cd /tmp -e bash -s -- "$win_src" <<'EOF'
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' wsl.exe -d Ubuntu-24.04 --cd /tmp -e bash -s -- "$win_src" <<'EOF'
 set -euo pipefail
 src_wsl="$(wslpath -u "$1")"
 scratch="$(mktemp -d /tmp/wsl-work.XXXXXX)"
@@ -134,6 +138,7 @@ No persistent host or WSL configuration is modified; revert any updated shell sc
 ## Edge Cases
 
 - **Use `wsl.exe -e bash -s -- "$win_path"`, not `wsl.exe -- bash -s -- "$win_path"`**: without `-e` (`--exec`), `wsl.exe` passes the command line through the distro's default shell before launching `bash`, which strips unescaped backslashes (`C:\Users\...` -> `C:Users...`) and breaks `wslpath -u "$1"`.
+- **Scope `MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'` per `wsl.exe` call from Git Bash / MSYS2**: otherwise MSYS2 auto-converts `--cd /tmp` into the host's Windows `%TEMP%` path before `wsl.exe` starts, breaking Linux `/tmp` CWD isolation (do not set `MSYS_NO_PATHCONV=1` globally; see `runtime-crlf-jq-and-msys-pathconv`).
 - **Do not pass `--cd /c/...` to `wsl.exe`**: `wsl.exe --cd` interprets Linux paths starting with `/` inside the distro (or Windows paths like `C:\...` on the host); passing an MSYS `/c/...` path to `--cd` fails immediately.
 - **Avoid invoking `wslpath -u` on a path that starts with `-` or contains backslashes inside unquoted double-quoted shell strings**: pass the Windows path via positional parameter (`bash -s -- "$win_path"`) rather than interpolating into `bash -lc "..."` (see `wsl-nested-quoting-and-mnt-io`).
 - **Keep heavy Linux builds off `/mnt/<drive>`**: cloning from `"$src_wsl"` into `mktemp -d /tmp/...` (ext4) solves both path-isolation safety and 9P `/mnt/<drive>` I/O latency in one step.
