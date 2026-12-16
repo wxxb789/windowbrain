@@ -82,7 +82,13 @@ $status = if ($devNullArtifacts.Count -gt 0 -or $offendingCalls.Count -gt 0) { '
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 if ($LASTEXITCODE -ne 0 -or -not $repoRoot) { throw 'Run inside the target Git repository.' }
 $repoRootFull = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
-$bakRoot = Join-Path $env:LOCALAPPDATA 'windowbrain\backups\dev-null'
+$sha256 = [Security.Cryptography.SHA256]::Create()
+try {
+    $repoKey = ([BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($repoRootFull.ToLowerInvariant()))) -replace '-', '').Substring(0, 16)
+} finally {
+    $sha256.Dispose()
+}
+$bakRoot = Join-Path $env:LOCALAPPDATA ("windowbrain\backups\dev-null\" + $repoKey)
 
 $artifacts = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
     Where-Object {
@@ -132,15 +138,24 @@ Re-run `Detect (Read-Only)` and confirm:
 
 # 2. Restore an untracked file backed up by Fix step 1:
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
-$bakRoot = Join-Path $env:LOCALAPPDATA 'windowbrain\backups\dev-null'
-if ($LASTEXITCODE -eq 0 -and $repoRoot -and (Test-Path -LiteralPath $bakRoot)) {
-    $bakRootFull = [IO.Path]::GetFullPath($bakRoot).TrimEnd('\', '/')
-    Get-ChildItem -LiteralPath $bakRoot -Recurse -File -Force | ForEach-Object {
-        $rel = [IO.Path]::GetFullPath($_.FullName).Substring($bakRootFull.Length + 1)
-        $dest = Join-Path $repoRoot $rel
-        $destParent = Split-Path -Parent $dest
-        if (-not (Test-Path -LiteralPath $destParent)) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
-        Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+if ($LASTEXITCODE -eq 0 -and $repoRoot) {
+    $repoRootFull = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        $repoKey = ([BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($repoRootFull.ToLowerInvariant()))) -replace '-', '').Substring(0, 16)
+    } finally {
+        $sha256.Dispose()
+    }
+    $bakRoot = Join-Path $env:LOCALAPPDATA ("windowbrain\backups\dev-null\" + $repoKey)
+    if (Test-Path -LiteralPath $bakRoot) {
+        $bakRootFull = [IO.Path]::GetFullPath($bakRoot).TrimEnd('\', '/')
+        Get-ChildItem -LiteralPath $bakRoot -Recurse -File -Force | ForEach-Object {
+            $rel = [IO.Path]::GetFullPath($_.FullName).Substring($bakRootFull.Length + 1)
+            $dest = Join-Path $repoRoot $rel
+            $destParent = Split-Path -Parent $dest
+            if (-not (Test-Path -LiteralPath $destParent)) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
+            Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+        }
     }
 }
 
