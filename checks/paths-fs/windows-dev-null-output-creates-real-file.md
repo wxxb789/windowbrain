@@ -53,8 +53,7 @@ $textFiles = @($rawLs -split "`0" | Where-Object { $_ -ne '' } |
 
 $offendingCalls = @()
 if ($textFiles.Count -gt 0) {
-    $offendingCalls = @($textFiles |
-        Select-String -Pattern '(?:\b(?:go\s+build|rustc|clang(?:\+\+)?|g(?:cc|\+\+)|cc|ld)\b[^\r\n]*-o\s*=?\s*/dev/null|-o\s+/dev/null)' |
+    $offendingCalls = @(Select-String -LiteralPath $textFiles -Pattern '(?:\b(?:go\s+build|rustc|clang(?:\+\+)?|g(?:cc|\+\+)|cc|ld)\b[^\r\n]*-o\s*=?\s*/dev/null|-o\s+/dev/null)' |
         Where-Object { $_.Line -notmatch '\bcurl\b' -and $_.Line -notmatch '^\s*#' } |
         Select-Object -First 20 Path, LineNumber, Line)
 }

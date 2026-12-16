@@ -35,14 +35,23 @@ if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
     return
 }
 
+# Discover installed WSL distributions dynamically (do not hardcode a distro name)
+$distroLines = ((& wsl.exe --list --verbose 2>&1) -replace "`0", '') -split "`r?`n" | Where-Object { $_.Trim() }
+$defaultLine = $distroLines | Where-Object { $_ -match '^\s*\*' } | Select-Object -First 1
+$defaultDistro = if ($defaultLine) { ($defaultLine -replace '^\s*\*\s*', '').Split(' ', [StringSplitOptions]::RemoveEmptyEntries)[0] } else { '' }
+if (-not $defaultDistro) {
+    [PSCustomObject]@{ Status = 'SKIP'; Reason = 'No WSL distributions registered' }
+    return
+}
+
 # 1. Verify wslpath round-trip dynamically against the current working directory
 $cwdWin = (Get-Location).ProviderPath
-$cwdWsl = (& wsl.exe -e wslpath -u $cwdWin 2>$null | Out-String).Trim()
-$roundTripWin = if ($cwdWsl) { (& wsl.exe -e wslpath -w $cwdWsl 2>$null | Out-String).Trim() } else { '' }
+$cwdWsl = (& wsl.exe -d $defaultDistro -e wslpath -u $cwdWin 2>$null | Out-String).Trim()
+$roundTripWin = if ($cwdWsl) { (& wsl.exe -d $defaultDistro -e wslpath -w $cwdWsl 2>$null | Out-String).Trim() } else { '' }
 $wslPathOk = ($LASTEXITCODE -eq 0) -and [bool]$cwdWsl -and ($roundTripWin.TrimEnd('\') -ieq $cwdWin.TrimEnd('\'))
 
 # 2. Check WSL automount root prefix (detect custom /etc/wsl.conf root vs default /mnt/)
-$wslConf = (& wsl.exe -e sh -c 'test -r /etc/wsl.conf && cat /etc/wsl.conf || true' 2>$null | Out-String)
+$wslConf = (& wsl.exe -d $defaultDistro -e sh -c 'test -r /etc/wsl.conf && cat /etc/wsl.conf || true' 2>$null | Out-String)
 $automountRoot = '/mnt/'
 if ($wslConf -match '(?ms)^\[automount\]\r?\n(.*?)(?=^\[|\z)' -and $Matches[1] -match '(?m)^\s*root\s*=\s*(\S+)') {
     $automountRoot = $Matches[1].Trim()
@@ -82,6 +91,7 @@ $status = if ((-not $wslPathOk) -or $unsafeWslScripts.Count -gt 0) { 'FAIL' } el
 
 [PSCustomObject]@{
     Status               = $status
+    DefaultDistro        = $defaultDistro
     CwdWin               = $cwdWin
     CwdWsl               = $cwdWsl
     WslPathRoundTripOk   = $wslPathOk
@@ -105,8 +115,11 @@ $status = if ((-not $wslPathOk) -or $unsafeWslScripts.Count -gt 0) { 'FAIL' } el
 ```bash
 # Safe Git Bash -> WSL bridge: fail closed, translate dynamically, and isolate CWD with --cd /tmp and git -C
 # Disable MSYS2 argument conversion per-command so --cd /tmp is not rewritten to Windows %TEMP%
+# Set WSL_DISTRO from `wsl.exe --list --quiet` (or use DefaultDistro discovered in Detect)
+WSL_DISTRO="${WSL_DISTRO:-$(wsl.exe --list --quiet 2>/dev/null | tr -d '\0\r' | awk 'NF{print $1; exit}')}"
+test -n "$WSL_DISTRO"
 win_src="$(cygpath -w "$SRC_REPO")"
-MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' wsl.exe -d Ubuntu-24.04 --cd /tmp -e bash -s -- "$win_src" <<'EOF'
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' wsl.exe -d "$WSL_DISTRO" --cd /tmp -e bash -s -- "$win_src" <<'EOF'
 set -euo pipefail
 src_wsl="$(wslpath -u "$1")"
 scratch="$(mktemp -d /tmp/wsl-work.XXXXXX)"
@@ -122,15 +135,19 @@ EOF
 ## Verify
 
 ```powershell
+$distroLines = ((& wsl.exe --list --verbose 2>&1) -replace "`0", '') -split "`r?`n" | Where-Object { $_.Trim() }
+$defaultLine = $distroLines | Where-Object { $_ -match '^\s*\*' } | Select-Object -First 1
+$distro = if ($defaultLine) { ($defaultLine -replace '^\s*\*\s*', '').Split(' ', [StringSplitOptions]::RemoveEmptyEntries)[0] } else { throw 'No default WSL distribution found.' }
 $cwdWin = (Get-Location).ProviderPath
 $probe = @'
 set -euo pipefail
 src_wsl="$(wslpath -u "$1")"
 test -d "$src_wsl"
 printf 'PWD=%s SRC_WSL=%s\n' "$PWD" "$src_wsl"
-'@ | wsl.exe --cd /tmp -e bash -s -- $cwdWin 2>&1 | Out-String
+'@ | wsl.exe -d $distro --cd /tmp -e bash -s -- $cwdWin 2>&1 | Out-String
 
 [PSCustomObject]@{
+    Distro   = $distro
     ExitCode = $LASTEXITCODE
     Output   = $probe.Trim()
 }
