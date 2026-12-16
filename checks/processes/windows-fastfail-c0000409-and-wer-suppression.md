@@ -26,7 +26,11 @@ On Windows 8/10/11, exit code `0xC0000409` (`-1073740791`, `STATUS_STACK_BUFFER_
 ## Detect (Read-Only)
 
 ```powershell
-# 1. Inspect inherited kernel32 ErrorMode in the current shell/runner process
+# 1. Inspect kernel32 ErrorMode in both the current shell and its parent process.
+#    Windows PowerShell 5.1 (powershell.exe) resets its own error mode on startup (clearing bit 0x2),
+#    whereas pwsh 7 preserves the inherited parent error mode. Querying the parent process via
+#    NtQueryInformationProcess(ProcessDefaultHardErrorMode = 12) detects inherited SEM_NOGPFAULTERRORBOX
+#    consistently across both PowerShell 5.1 and PowerShell 7.
 if (-not ('WinBrainKernel32ErrorMode' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
@@ -34,11 +38,50 @@ using System.Runtime.InteropServices;
 public static class WinBrainKernel32ErrorMode {
     [DllImport("kernel32.dll")]
     public static extern uint GetErrorMode();
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("ntdll.dll")]
+    public static extern int NtQueryInformationProcess(
+        IntPtr ProcessHandle,
+        int ProcessInformationClass,
+        out uint ProcessInformation,
+        uint ProcessInformationLength,
+        out uint ReturnLength);
 }
 '@
 }
 $errorMode = [WinBrainKernel32ErrorMode]::GetErrorMode()
-$semNoGpFault = [bool]($errorMode -band 0x2)
+$selfSemNoGpFault = [bool]($errorMode -band 0x2)
+
+$parentPid = $null
+$parentErrorMode = $null
+$parentSemNoGpFault = $null
+try {
+    $selfProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
+    if ($selfProc -and $selfProc.ParentProcessId) {
+        $parentPid = [uint32]$selfProc.ParentProcessId
+        $hParent = [WinBrainKernel32ErrorMode]::OpenProcess(0x1000, $false, $parentPid) # PROCESS_QUERY_LIMITED_INFORMATION
+        if ($hParent -ne [IntPtr]::Zero) {
+            try {
+                $ntMode = [uint32]0
+                $retLen = [uint32]0
+                $ntStatus = [WinBrainKernel32ErrorMode]::NtQueryInformationProcess($hParent, 12, [ref]$ntMode, 4, [ref]$retLen)
+                if ($ntStatus -eq 0) {
+                    # Kernel stores bit 0 (SEM_FAILCRITICALERRORS) inverted; XOR 1 aligns with Win32 GetErrorMode(), bit 0x2 is SEM_NOGPFAULTERRORBOX
+                    $parentErrorMode = $ntMode -bxor 0x1
+                    $parentSemNoGpFault = [bool]($ntMode -band 0x2)
+                }
+            } finally {
+                [void][WinBrainKernel32ErrorMode]::CloseHandle($hParent)
+            }
+        }
+    }
+} catch {
+    # Parent process already exited or is inaccessible; fall back to current process GetErrorMode()
+}
+$semNoGpFault = $selfSemNoGpFault -or ($parentSemNoGpFault -eq $true)
 
 # 2. Check WerSvc state and WER policy/LocalDumps registry keys
 $werSvc = Get-Service -Name 'WerSvc' -ErrorAction SilentlyContinue
@@ -122,6 +165,8 @@ $status = if ($semNoGpFault -or $werDisabledKeys.Count -gt 0 -or $unguardedFfi.C
 [PSCustomObject]@{
     Status                   = $status
     ErrorModeHex             = ('0x{0:X}' -f $errorMode)
+    ParentPid                = $parentPid
+    ParentErrorModeHex       = if ($null -ne $parentErrorMode) { ('0x{0:X}' -f $parentErrorMode) } else { $null }
     SemNoGpFaultInherited    = $semNoGpFault
     WerSvcStatus             = if ($werSvc) { "$($werSvc.Status) ($($werSvc.StartType))" } else { 'MISSING' }
     WerDisabledPolicyKeys    = $werDisabledKeys
@@ -163,11 +208,10 @@ unsafe extern "system" fn wnd_proc(
    - Attach an out-of-process debugger or Sysinternals ProcDump (`procdump64.exe -accepteula -e -ma -w <target.exe> <dump-dir>`) to capture `int 0x29` and inspect `ExceptionInformation[0]` (`0x7` = `FAST_FAIL_FATAL_APP_EXIT`, `0x2` = `/GS` stack cookie, `0x3` = `CORRUPT_LIST_ENTRY`, `0xA` = CFG).
 
 ```powershell
-# Non-admin: launch target with stderr captured and full Rust backtrace, clearing SEM_NOGPFAULTERRORBOX in-process
-$dumpLog = Join-Path $env:TEMP 'fastfail-stderr.log'
+# Non-admin: enable full Rust backtraces and redirect stderr to a file so GUI-subsystem panics are not dropped
 $env:RUST_BACKTRACE = 'full'
-# Example with stderr redirected so GUI-subsystem panics are not dropped:
-# & '<TARGET_EXE>' <ARGS> 2> $dumpLog
+# Example (replace <TARGET_EXE> and <ARGS>):
+# & '<TARGET_EXE>' <ARGS> 2> (Join-Path $env:TEMP 'fastfail-stderr.log')
 ```
 
 3. **Optional (Admin): enable WER `LocalDumps` for a specific crashing binary** (replace `<TARGET_EXE_NAME>`, e.g. `myapp.exe`):

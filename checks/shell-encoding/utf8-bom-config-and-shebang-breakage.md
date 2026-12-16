@@ -92,11 +92,21 @@ $status = if ($bomFiles.Count -gt 0) { 'FAIL' } else { 'PASS' }
 
 ## Fix
 
-1. **Strip UTF-8 BOM bytes (`EF BB BF`) in place from the affected tracked files** (preserving existing file bytes and line endings without re-encoding):
+1. **Strip UTF-8 BOM bytes (`EF BB BF`) in place from the affected tracked files** (preserving existing file bytes, uncommitted edits, and line endings without re-encoding; records the exact modified paths under `$env:LOCALAPPDATA\windowbrain\backups\utf8-bom` so `Rollback` restores only the 3-byte BOM without discarding working-tree changes):
 
 ```powershell
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 if ($LASTEXITCODE -ne 0 -or -not $repoRoot) { throw 'Run inside the target Git repository.' }
+$repoRootFull = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
+$sha256 = [Security.Cryptography.SHA256]::Create()
+try {
+    $repoKey = ([BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($repoRootFull.ToLowerInvariant()))) -replace '-', '').Substring(0, 16)
+} finally {
+    $sha256.Dispose()
+}
+$manifestDir = Join-Path $env:LOCALAPPDATA 'windowbrain\backups\utf8-bom'
+$manifestPath = Join-Path $manifestDir ($repoKey + '.paths')
+$modified = New-Object Collections.Generic.List[string]
 
 $targets = @('<relpath-1>', '<relpath-2>') # replace with paths reported in BomFiles
 foreach ($rel in $targets) {
@@ -107,7 +117,15 @@ foreach ($rel in $targets) {
         $stripped = New-Object byte[] ($bytes.Length - 3)
         [Array]::Copy($bytes, 3, $stripped, 0, $stripped.Length)
         [IO.File]::WriteAllBytes($full, $stripped)
+        [void]$modified.Add($rel.Replace('\', '/'))
     }
+}
+
+if ($modified.Count -gt 0) {
+    if (-not (Test-Path -LiteralPath $manifestDir)) { New-Item -ItemType Directory -Path $manifestDir -Force | Out-Null }
+    $existing = if (Test-Path -LiteralPath $manifestPath) { @([IO.File]::ReadAllLines($manifestPath, [Text.UTF8Encoding]::new($false))) } else { @() }
+    $merged = @($existing + $modified | Where-Object { $_ -ne '' } | Select-Object -Unique)
+    [IO.File]::WriteAllLines($manifestPath, [string[]]$merged, [Text.UTF8Encoding]::new($false))
 }
 ```
 
@@ -138,8 +156,35 @@ Re-run `Detect (Read-Only)` and confirm:
 ## Rollback
 
 ```powershell
-# Restore original bytes of any stripped tracked file
-git checkout -- '<relpath-1>'
+# Prepend the 3-byte UTF-8 BOM (EF BB BF) back onto only the exact files modified by Fix
+# without touching uncommitted working-tree edits or line endings.
+$repoRoot = (& git rev-parse --show-toplevel 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $repoRoot) { throw 'Run inside the target Git repository.' }
+$repoRootFull = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
+$sha256 = [Security.Cryptography.SHA256]::Create()
+try {
+    $repoKey = ([BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($repoRootFull.ToLowerInvariant()))) -replace '-', '').Substring(0, 16)
+} finally {
+    $sha256.Dispose()
+}
+$manifestPath = Join-Path $env:LOCALAPPDATA ("windowbrain\backups\utf8-bom\" + $repoKey + '.paths')
+if (-not (Test-Path -LiteralPath $manifestPath)) {
+    Write-Warning "No windowbrain UTF-8 BOM rollback manifest found at $manifestPath."
+} else {
+    $bom = [byte[]]@(0xEF, 0xBB, 0xBF)
+    $paths = @([IO.File]::ReadAllLines($manifestPath, [Text.UTF8Encoding]::new($false)) | Where-Object { $_ -ne '' })
+    foreach ($rel in $paths) {
+        $full = Join-Path $repoRoot $rel
+        if (-not (Test-Path -LiteralPath $full)) { continue }
+        $bytes = [IO.File]::ReadAllBytes($full)
+        if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { continue }
+        $restored = New-Object byte[] ($bytes.Length + 3)
+        [Array]::Copy($bom, 0, $restored, 0, 3)
+        [Array]::Copy($bytes, 0, $restored, 3, $bytes.Length)
+        [IO.File]::WriteAllBytes($full, $restored)
+    }
+    Remove-Item -LiteralPath $manifestPath -Force
+}
 ```
 
 ## Edge Cases

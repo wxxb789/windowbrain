@@ -57,10 +57,12 @@ if ($wslConf -match '(?ms)^\[automount\]\r?\n(.*?)(?=^\[|\z)' -and $Matches[1] -
     $automountRoot = $Matches[1].Trim()
 }
 
-# 3. Audit tracked shell scripts inside a Git repo for unsafe wsl.exe invocations (missing set -e or passing MSYS /<drive>/ paths)
+# 3. Audit tracked shell scripts inside a Git repo for wsl.exe invocations passing raw MSYS /<drive>/ paths
+#    (skip when /etc/wsl.conf sets [automount] root = /, where /<drive>/ is a valid WSL automount path)
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 $unsafeWslScripts = @()
-if ($LASTEXITCODE -eq 0 -and $repoRoot) {
+$normalizedAutomountRoot = '/' + $automountRoot.Trim('/')
+if ($LASTEXITCODE -eq 0 -and $repoRoot -and ($normalizedAutomountRoot -ne '/')) {
     $psi = New-Object Diagnostics.ProcessStartInfo 'git', ('-C "' + $repoRoot.Replace('"', '\"') + '" ls-files -z -- "*.sh"')
     $psi.RedirectStandardOutput = $true
     $psi.UseShellExecute = $false
@@ -76,7 +78,8 @@ if ($LASTEXITCODE -eq 0 -and $repoRoot) {
         for ($i = 0; $i -lt $lines.Length; $i++) {
             $line = $lines[$i]
             if ($line -match '^\s*#') { continue }
-            if ($line -match '\bwsl(?:\.exe)?\b' -and $line -match '(?<!/mnt)/[a-zA-Z]/') {
+            $rootPrefixRegex = [regex]::Escape($normalizedAutomountRoot)
+            if ($line -match '\bwsl(?:\.exe)?\b' -and $line -match "(?<!$rootPrefixRegex)/[a-zA-Z]/") {
                 $unsafeWslScripts += [PSCustomObject]@{
                     Path       = $rel.Replace('\', '/')
                     LineNumber = $i + 1
@@ -146,21 +149,25 @@ $distroLines = ((& wsl.exe --list --verbose 2>&1) -replace "`0", '') -split "`r?
 $defaultLine = $distroLines | Where-Object { $_ -match '^\s*\*' } | Select-Object -First 1
 $distro = if ($defaultLine) { ($defaultLine -replace '^\s*\*\s*', '').Split(' ', [StringSplitOptions]::RemoveEmptyEntries)[0] } else { throw 'No default WSL distribution found.' }
 $cwdWin = (Get-Location).ProviderPath
-$probe = @'
+$probeScript = (@'
 set -euo pipefail
 src_wsl="$(wslpath -u "$1")"
 test -d "$src_wsl"
 printf 'PWD=%s SRC_WSL=%s\n' "$PWD" "$src_wsl"
-'@ | wsl.exe -d $distro --cd /tmp -e bash -s -- $cwdWin 2>&1 | Out-String
+# trailing comment absorbs the CRLF appended by PowerShell piped stdin
+'@) -replace "`r`n", "`n"
+$probe = $probeScript | wsl.exe -d $distro --cd /tmp -e bash -s -- $cwdWin 2>&1 | Out-String
+$matched = $probe -match '(?m)^PWD=/tmp SRC_WSL=/'
 
 [PSCustomObject]@{
     Distro   = $distro
     ExitCode = $LASTEXITCODE
+    Matched  = $matched
     Output   = $probe.Trim()
 }
 ```
 
-- **PASS**: `ExitCode -eq 0`, `Output` starts with `PWD=/tmp SRC_WSL=`, AND re-running `Detect (Read-Only)` reports `Status -eq 'PASS'`.
+- **PASS**: `ExitCode -eq 0`, `Matched -eq $true` (`Output` matches `(?m)^PWD=/tmp SRC_WSL=/`), AND re-running `Detect (Read-Only)` reports `Status -eq 'PASS'`.
 
 ## Rollback
 

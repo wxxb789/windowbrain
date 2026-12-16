@@ -40,7 +40,7 @@ $devNullArtifacts = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Force
     Select-Object -First 20 FullName, @{ Name = 'SizeMB'; Expression = { [math]::Round($_.Length / 1MB, 2) } })
 
 # 2. Scan tracked scripts, workflows, Makefiles, and Go/Rust/C build wrappers for -o /dev/null
-$psi = New-Object Diagnostics.ProcessStartInfo 'git', ('-C "' + $repoRoot.Replace('"', '\"') + '" ls-files -z -- "*.sh" "*.ps1" "*.psm1" "*.py" "*.yml" "*.yaml" "Makefile" "*.mk" "Justfile" "*.json"')
+$psi = New-Object Diagnostics.ProcessStartInfo 'git', ('-C "' + $repoRoot.Replace('"', '\"') + '" ls-files -z -- "*.sh" "*.ps1" "*.psm1" "*.py" "*.yml" "*.yaml" ":(glob)**/Makefile" "*.mk" ":(glob)**/Justfile" "*.json"')
 $psi.RedirectStandardOutput = $true
 $psi.UseShellExecute = $false
 $psi.StandardOutputEncoding = [Text.UTF8Encoding]::new($false)
@@ -53,7 +53,7 @@ $textFiles = @($rawLs -split "`0" | Where-Object { $_ -ne '' } |
 
 $offendingCalls = @()
 if ($textFiles.Count -gt 0) {
-    $offendingCalls = @(Select-String -LiteralPath $textFiles -Pattern '(?:\b(?:go\s+build|rustc|clang(?:\+\+)?|g(?:cc|\+\+)|cc|ld)\b[^\r\n]*-o\s*=?\s*/dev/null|-o\s+/dev/null)' |
+    $offendingCalls = @(Select-String -LiteralPath $textFiles -CaseSensitive -Pattern '(?:\b(?:go\s+build|rustc|clang(?:\+\+)?|g(?:cc|\+\+)|cc|ld)\b[^\r\n]*-o\s*=?\s*/dev/null|-o\s+/dev/null)' |
         Where-Object { $_.Line -notmatch '\bcurl\b' -and $_.Line -notmatch '^\s*#' } |
         Select-Object -First 20 Path, LineNumber, Line)
 }
@@ -97,13 +97,18 @@ $artifacts = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Force -Error
         $_.FullName -notmatch '[\\/]\.git[\\/]'
     })
 
+$clearedStaleBackup = $false
 foreach ($file in $artifacts) {
     $fullPath = [IO.Path]::GetFullPath($file.FullName)
     $rel = $fullPath.Substring($repoRootFull.Length + 1).Replace('\', '/')
-    $trackedHit = @(& git -c core.quotepath=false -C $repoRoot ls-files -- $rel)
+    $trackedHit = @(& git --literal-pathspecs -c core.quotepath=false -C $repoRoot ls-files -- $rel)
     if ($trackedHit.Count -gt 0) {
-        & git -C $repoRoot rm -- $rel
+        & git --literal-pathspecs -C $repoRoot rm -- $rel
     } else {
+        if (-not $clearedStaleBackup) {
+            if (Test-Path -LiteralPath $bakRoot) { Remove-Item -LiteralPath $bakRoot -Recurse -Force }
+            $clearedStaleBackup = $true
+        }
         $bakDest = Join-Path $bakRoot ($rel.Replace('/', '\'))
         $bakParent = Split-Path -Parent $bakDest
         if (-not (Test-Path -LiteralPath $bakParent)) { New-Item -ItemType Directory -Path $bakParent -Force | Out-Null }
@@ -154,8 +159,9 @@ if ($LASTEXITCODE -eq 0 -and $repoRoot) {
             $dest = Join-Path $repoRoot $rel
             $destParent = Split-Path -Parent $dest
             if (-not (Test-Path -LiteralPath $destParent)) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
-            Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+            Move-Item -LiteralPath $_.FullName -Destination $dest -Force
         }
+        Remove-Item -LiteralPath $bakRoot -Recurse -Force
     }
 }
 
