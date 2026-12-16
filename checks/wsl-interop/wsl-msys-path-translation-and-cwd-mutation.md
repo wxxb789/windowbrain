@@ -1,0 +1,139 @@
+---
+id: wsl-msys-path-translation-and-cwd-mutation
+category: wsl-interop
+severity: high
+requires_admin: false
+shell: powershell
+reversible: true
+applies_to: Windows 10/11 (Git Bash / MSYS2, WSL2, git worktrees, agent scratch scripts)
+symptoms:
+  - "Passing a Git Bash/MSYS path (`/c/...`, `/d/...`) into `wsl.exe` fails `git clone` or `cd` with `No such file or directory`"
+  - "After a failed `cd` or `git clone` inside a `wsl.exe` wrapper without `set -e`, subsequent `git` commands execute in the caller's session CWD and mutate the primary repo checkout"
+  - "`uv run`, `git`, or Windows tools invoked from WSL fail when given `/mnt/<drive>/...` paths instead of Windows paths"
+---
+
+# MSYS `/c/...` Path Passed to `wsl.exe` Failing `git clone` & Mutating Primary Checkout
+
+## Failure Mode
+
+Windows developers and AI agents routinely bridge three incompatible path namespaces on the same machine:
+
+- **Win32**: `C:\Users\name\repo` (or `C:/Users/name/repo`)
+- **MSYS2 / Git Bash**: `/c/Users/name/repo`
+- **WSL2**: `/mnt/c/Users/name/repo` (or custom `/etc/wsl.conf` `[automount] root`)
+
+Two high-impact failure modes occur at this boundary:
+
+1. **Silent primary-checkout corruption**: A script running in Git Bash builds a scratch path or source repo path in MSYS format (`/c/...` or `/d/...`) and passes it into `wsl.exe`. Inside WSL, `/c/...` does not exist, so `git clone /c/... "$scratch"` or `cd "$scratch"` fails. Because `wsl.exe` inherits the caller's Windows working directory (translated to `/mnt/<drive>/...`), any subsequent `git checkout`, `git add`, or `git commit` in a script lacking `set -eu` and `git -C "$scratch"` executes directly inside the **primary repository checkout**—detaching `HEAD` or committing untracked scratch files.
+2. **Hardcoded `/mnt/<drive>` vs custom automount roots**: Even when scripts hand-translate `/c/...` -> `/mnt/c/...` with `sed`, hosts with custom `[automount] root = /` in `/etc/wsl.conf` break hardcoded `/mnt/` rewrites. Always translate dynamically with `cygpath -w` (MSYS -> Win32) and `wslpath -u` / `wslpath -w` (Win32 <-> WSL).
+
+## Detect (Read-Only)
+
+```powershell
+if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) {
+    [PSCustomObject]@{ Status = 'SKIP'; Reason = 'wsl.exe not installed' }
+    return
+}
+
+# 1. Verify wslpath round-trip dynamically against the current working directory
+$cwdWin = (Get-Location).ProviderPath
+$cwdWsl = (& wsl.exe -e wslpath -u $cwdWin 2>$null | Out-String).Trim()
+$roundTripWin = if ($cwdWsl) { (& wsl.exe -e wslpath -w $cwdWsl 2>$null | Out-String).Trim() } else { '' }
+$wslPathOk = ($LASTEXITCODE -eq 0) -and [bool]$cwdWsl -and ($roundTripWin.TrimEnd('\') -ieq $cwdWin.TrimEnd('\'))
+
+# 2. Check WSL automount root prefix (detect custom /etc/wsl.conf root vs default /mnt/)
+$automountRoot = (& wsl.exe -e awk -F= '/^\[automount\]/{in_a=1;next}/^\[/{in_a=0}in_a&&$1~/^[[:space:]]*root[[:space:]]*$/{gsub(/[[:space:]]/,"",$2);print $2;exit}' /etc/wsl.conf 2>$null | Out-String).Trim()
+if (-not $automountRoot) { $automountRoot = '/mnt/' }
+
+# 3. Audit tracked shell scripts inside a Git repo for unsafe wsl.exe invocations (missing set -e or passing MSYS /<drive>/ paths)
+$repoRoot = (& git rev-parse --show-toplevel 2>$null)
+$unsafeWslScripts = @()
+if ($LASTEXITCODE -eq 0 -and $repoRoot) {
+    $shFiles = @(& git -C $repoRoot ls-files '*.sh' |
+        ForEach-Object { Join-Path $repoRoot $_ } |
+        Where-Object { Test-Path -LiteralPath $_ })
+    foreach ($f in $shFiles) {
+        $lines = [IO.File]::ReadAllLines($f)
+        for ($i = 0; $i -lt $lines.Length; $i++) {
+            $line = $lines[$i]
+            if ($line -match '^\s*#') { continue }
+            if ($line -match '\bwsl(?:\.exe)?\b' -and $line -match '(?<!/mnt)/[a-zA-Z]/') {
+                $unsafeWslScripts += [PSCustomObject]@{
+                    Path       = [IO.Path]::GetRelativePath($repoRoot, $f).Replace('\', '/')
+                    LineNumber = $i + 1
+                    Line       = $line.Trim()
+                }
+            }
+        }
+    }
+}
+
+$status = if ((-not $wslPathOk) -or $unsafeWslScripts.Count -gt 0) { 'FAIL' } else { 'PASS' }
+
+[PSCustomObject]@{
+    Status               = $status
+    CwdWin               = $cwdWin
+    CwdWsl               = $cwdWsl
+    WslPathRoundTripOk   = $wslPathOk
+    AutomountRoot        = $automountRoot
+    UnsafeWslScriptCount = $unsafeWslScripts.Count
+    UnsafeWslScripts     = @($unsafeWslScripts | Select-Object -First 15)
+}
+```
+
+- **PASS**: `Status -eq 'PASS'` (`WslPathRoundTripOk -eq $true` AND `UnsafeWslScriptCount -eq 0`).
+- **FAIL**: `Status -eq 'FAIL'` (`wslpath` round-trip failed OR tracked `.sh` scripts pass raw MSYS `/<drive>/...` paths to `wsl.exe`).
+- **SKIP**: `Status -eq 'SKIP'` (`wsl.exe` is not installed).
+
+## Fix
+
+1. **Translate paths dynamically at the boundary—never pass raw MSYS `/<drive>/...` paths to `wsl.exe`**:
+   - From **Git Bash / MSYS2** into **WSL**: convert MSYS -> Win32 with `cygpath -w`, then Win32 -> WSL with `wsl.exe -d <Distro> -e wslpath -u` (or pass the Win32 path to `wsl.exe ... -e bash -s -- "$win_src"` and run `wslpath -u "$1"` inside WSL; use `-e`, not `--`, so WSL does not pass Windows backslashes through a login shell first).
+   - From **PowerShell** into **WSL**: pass `(Get-Item -LiteralPath $p).FullName` (Win32) and run `wslpath -u "$1"` inside WSL.
+   - From **WSL** into **Windows executables** (`uv.exe`, `git.exe`, `pwsh.exe`): convert with `wslpath -w "$linux_path"`.
+
+```bash
+# Safe Git Bash -> WSL bridge: fail closed, translate dynamically, and isolate CWD with --cd /tmp and git -C
+win_src="$(cygpath -w "$SRC_REPO")"
+wsl.exe -d Ubuntu-24.04 --cd /tmp -e bash -s -- "$win_src" <<'EOF'
+set -euo pipefail
+src_wsl="$(wslpath -u "$1")"
+scratch="$(mktemp -d /tmp/wsl-work.XXXXXX)"
+trap 'rm -rf "$scratch"' EXIT
+git clone -- "$src_wsl" "$scratch/repo"
+git -C "$scratch/repo" status --short
+EOF
+```
+
+2. **Pass `--cd /tmp` (or `--cd ~`) to `wsl.exe` for scratch work** so even if an error occurred before `cd`, WSL never starts inside the host's primary Git repository checkout.
+3. **Always pair `set -euo pipefail` with explicit `git -C "$scratch"`** on every Git invocation inside scratch scripts.
+
+## Verify
+
+```powershell
+$cwdWin = (Get-Location).ProviderPath
+$probe = @'
+set -euo pipefail
+src_wsl="$(wslpath -u "$1")"
+test -d "$src_wsl"
+printf 'PWD=%s SRC_WSL=%s\n' "$PWD" "$src_wsl"
+'@ | wsl.exe --cd /tmp -e bash -s -- $cwdWin 2>&1 | Out-String
+
+[PSCustomObject]@{
+    ExitCode = $LASTEXITCODE
+    Output   = $probe.Trim()
+}
+```
+
+- **PASS**: `ExitCode -eq 0`, `Output` starts with `PWD=/tmp SRC_WSL=`, AND re-running `Detect (Read-Only)` reports `Status -eq 'PASS'`.
+
+## Rollback
+
+No persistent host or WSL configuration is modified; revert any updated shell scripts with `git checkout -- <script-path>`.
+
+## Edge Cases
+
+- **Use `wsl.exe -e bash -s -- "$win_path"`, not `wsl.exe -- bash -s -- "$win_path"`**: without `-e` (`--exec`), `wsl.exe` passes the command line through the distro's default shell before launching `bash`, which strips unescaped backslashes (`C:\Users\...` -> `C:Users...`) and breaks `wslpath -u "$1"`.
+- **Do not pass `--cd /c/...` to `wsl.exe`**: `wsl.exe --cd` interprets Linux paths starting with `/` inside the distro (or Windows paths like `C:\...` on the host); passing an MSYS `/c/...` path to `--cd` fails immediately.
+- **Avoid invoking `wslpath -u` on a path that starts with `-` or contains backslashes inside unquoted double-quoted shell strings**: pass the Windows path via positional parameter (`bash -s -- "$win_path"`) rather than interpolating into `bash -lc "..."` (see `wsl-nested-quoting-and-mnt-io`).
+- **Keep heavy Linux builds off `/mnt/<drive>`**: cloning from `"$src_wsl"` into `mktemp -d /tmp/...` (ext4) solves both path-isolation safety and 9P `/mnt/<drive>` I/O latency in one step.

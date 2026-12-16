@@ -10,6 +10,7 @@ symptoms:
   - "Agent running `bash -lc ...` invokes `C:\\Windows\\System32\\bash.exe` (WSL) instead of Git Bash"
   - "`/c/Users/...: No such file or directory` because WSL expects `/mnt/c/...` while MSYS/Git Bash expects `/c/...`"
   - "Native Windows tools (`pwsh`, `git`, `node`, `uv`) return `exit 127` / `No such file or directory` inside `bash`"
+  - "Background daemon/service wrapper launched via bare `bash` fails with `exit 127` or `touch: C:/...: No such file or directory` because WSL bash cannot open Windows drive-letter paths"
 ---
 
 # `System32\bash.exe` (WSL) Shadowing Git Bash on `PATH`
@@ -104,4 +105,5 @@ Remove-Item Env:CLAUDE_CODE_GIT_BASH_PATH -ErrorAction SilentlyContinue
 ## Edge Cases
 
 - On Windows, `Machine` `PATH` is always evaluated before `User` `PATH`. Adding `Git\bin` only to `User` `PATH` will **not** beat `C:\Windows\System32\bash.exe`; use explicit agent shell configuration (`CLAUDE_CODE_GIT_BASH_PATH` or your harness's shell binary setting).
+- Background daemons or service supervisors that spawn nested `bash` subprocesses (e.g., `bash "$ROOT/script.sh"`) inherit `System32\bash.exe` and fail on `C:/...` paths (`exit 127` / `No such file or directory`) even while a supervisor reports the wrapper PID as adopted/running. Launch the supervisor with the absolute Git Bash executable (`"$gitBash"`) and prepend its `bin` directory to `PATH` inside the spawned environment, or migrate the launcher to Python/PowerShell.
 - If you *intentionally* want WSL Linux bash, invoke `wsl.exe -d <DistroName> -- bash` explicitly instead of relying on deprecated `System32\bash.exe`.

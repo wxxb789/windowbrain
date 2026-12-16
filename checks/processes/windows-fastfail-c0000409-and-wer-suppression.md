@@ -1,0 +1,187 @@
+---
+id: windows-fastfail-c0000409-and-wer-suppression
+category: processes
+severity: high
+requires_admin: false
+shell: powershell
+reversible: true
+applies_to: Windows 10/11 (Rust >= 1.81, MSVC/UCRT, Win32 FFI callbacks, automated test runners)
+symptoms:
+  - "Process exits with `0xC0000409` (`-1073740791`, `STATUS_STACK_BUFFER_OVERRUN`) despite no stack overflow or heap corruption"
+  - "Rust `extern \"system\"` Win32 callback (`WndProc`, timer, hook, COM vtable) panics and terminates immediately with `0xC0000409` (`panic in a function that cannot unwind`)"
+  - "Crash produces zero Windows Error Reporting (`Event ID 1000`/`1001`) entries and zero `LocalDumps` files when launched from an agent or test runner"
+  - "In-process SEH, VEH, or `SetUnhandledExceptionFilter` crash handler never fires before exit `0xC0000409`"
+---
+
+# Windows `0xC0000409` (`__fastfail`) Misdiagnosis & `SEM_NOGPFAULTERRORBOX` WER Suppression
+
+## Failure Mode
+
+On Windows 8/10/11, exit code `0xC0000409` (`-1073740791`, `STATUS_STACK_BUFFER_OVERRUN`) is rarely a classic stack buffer overflow (ordinary stack exhaustion exits `0xC00000FD` `STATUS_STACK_OVERFLOW`, and NT heap corruption exits `0xC0000374` `STATUS_HEAP_CORRUPTION`). Instead, the kernel reports `0xC0000409` for **any** `int 0x29` (`__fastfail(subcode)`) instruction, including:
+
+1. **Rust `>= 1.81` nounwind ABI abort & MSVC `abort()` (`FAST_FAIL_FATAL_APP_EXIT = 7`)**: Rust's `std::sys::pal::windows::abort_internal()` and `ucrtbase!abort` execute `__fastfail(7)`. When a panic unwinds into a non-unwinding FFI boundary (`extern "system"` / `extern "C"` without `std::panic::catch_unwind`, such as a Win32 `WndProc`, timer, or COM vtable callback) or panics a second time inside `Drop` during unwinding, the runtime immediately triggers `__fastfail(7)`.
+2. **In-process handlers cannot intercept `__fastfail`**: The kernel bypasses user-mode SEH, VEH, and `SetUnhandledExceptionFilter`. For `#![windows_subsystem = "windows"]` GUI binaries whose `STD_ERROR_HANDLE` is unbound, Rust's panic message is also dropped unless stderr is redirected to a file or pipe.
+3. **Inherited `SEM_NOGPFAULTERRORBOX` (`0x0002`) silently disables WER and `LocalDumps`**: Test harnesses, CI agents, and Python/remote launchers frequently call `SetErrorMode(SEM_NOGPFAULTERRORBOX)` to suppress crash dialogs. Because the process error mode is inherited across `CreateProcessW` (unless `CREATE_DEFAULT_ERROR_MODE` is passed), the kernel skips launching `WerFault.exe` entirely—leaving **zero** `Application` Event ID `1000`/`1001` records and **zero** dumps under `LocalDumps`.
+
+## Detect (Read-Only)
+
+```powershell
+# 1. Inspect inherited kernel32 ErrorMode in the current shell/runner process
+if (-not ('WinBrainKernel32ErrorMode' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class WinBrainKernel32ErrorMode {
+    [DllImport("kernel32.dll")]
+    public static extern uint GetErrorMode();
+}
+'@
+}
+$errorMode = [WinBrainKernel32ErrorMode]::GetErrorMode()
+$semNoGpFault = [bool]($errorMode -band 0x2)
+
+# 2. Check WerSvc state and WER policy/LocalDumps registry keys
+$werSvc = Get-Service -Name 'WerSvc' -ErrorAction SilentlyContinue
+$werDisabledKeys = @()
+foreach ($key in @(
+    'HKCU:\Software\Microsoft\Windows\Windows Error Reporting',
+    'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting',
+    'HKCU:\Software\Policies\Microsoft\Windows\Windows Error Reporting',
+    'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting'
+)) {
+    if (Test-Path -LiteralPath $key) {
+        $props = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+        if ($null -ne $props.Disabled -and [int]$props.Disabled -eq 1) {
+            $werDisabledKeys += $key
+        }
+    }
+}
+
+# 3. Check recent Application Error (1000) events for 0xc0000409 (last 7 days)
+$since = (Get-Date).AddDays(-7)
+$recentFastFail = @(Get-WinEvent -FilterHashtable @{
+    LogName   = 'Application'
+    Id        = 1000
+    StartTime = $since
+} -ErrorAction SilentlyContinue |
+    Where-Object { $_.Message -match '0xc0000409' } |
+    Select-Object -First 10 TimeCreated, @{ Name = 'Summary'; Expression = { ($_.Message -split "`r?`n" | Select-Object -First 4) -join ' | ' } })
+
+# 4. If inside a Git repository with Rust sources, scan extern "system"/"C" callbacks lacking catch_unwind
+$repoRoot = (& git rev-parse --show-toplevel 2>$null)
+$unguardedFfi = @()
+if ($LASTEXITCODE -eq 0 -and $repoRoot) {
+    $rsFiles = @(& git -C $repoRoot ls-files '*.rs' |
+        ForEach-Object { Join-Path $repoRoot $_ } |
+        Where-Object { Test-Path -LiteralPath $_ })
+    foreach ($f in $rsFiles) {
+        $text = [IO.File]::ReadAllText($f)
+        if ($text -match 'extern\s+"(?:system|C)"\s+fn\b' -and $text -notmatch 'catch_unwind') {
+            $hits = @(Select-String -LiteralPath $f -Pattern 'extern\s+"(?:system|C)"\s+fn\b' |
+                Select-Object -First 5 Path, LineNumber, Line)
+            $unguardedFfi += $hits
+        }
+    }
+}
+
+$status = if ($semNoGpFault -or $werDisabledKeys.Count -gt 0 -or $unguardedFfi.Count -gt 0) { 'FAIL' } else { 'PASS' }
+
+[PSCustomObject]@{
+    Status                   = $status
+    ErrorModeHex             = ('0x{0:X}' -f $errorMode)
+    SemNoGpFaultInherited    = $semNoGpFault
+    WerSvcStatus             = if ($werSvc) { "$($werSvc.Status) ($($werSvc.StartType))" } else { 'MISSING' }
+    WerDisabledPolicyKeys    = $werDisabledKeys
+    RecentC0000409EventCount = $recentFastFail.Count
+    RecentC0000409Events     = $recentFastFail
+    UnguardedRustFfiCount    = $unguardedFfi.Count
+    UnguardedRustFfiSamples  = @($unguardedFfi | Select-Object -First 10)
+}
+```
+
+- **PASS**: `Status -eq 'PASS'` (`SemNoGpFaultInherited -eq $false`, `WerDisabledPolicyKeys.Count -eq 0`, and `UnguardedRustFfiCount -eq 0`).
+- **FAIL**: `Status -eq 'FAIL'` (current runner inherits `SEM_NOGPFAULTERRORBOX`, WER is disabled by registry/policy, or tracked Rust `extern "system"`/`extern "C"` callbacks lack `catch_unwind`).
+- **SKIP**: Not applicable.
+
+## Fix
+
+1. **Wrap Rust `extern "system"` / `extern "C"` Win32 callbacks in `std::panic::catch_unwind`** (and avoid panicking inside `Drop`) so panics never cross a non-unwinding ABI boundary:
+
+```rust
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_window_message(hwnd, msg, wparam, lparam)
+    }));
+    match result {
+        Ok(res) => res,
+        Err(_) => DefWindowProcW(hwnd, msg, wparam, lparam), // log via panic hook first
+    }
+}
+```
+
+2. **Capture the real panic backtrace and `__fastfail` subcode without Admin rights**:
+   - Redirect `stderr` explicitly (especially for `#![windows_subsystem = "windows"]` GUI binaries) with `RUST_BACKTRACE=full`.
+   - When launching a test child from a parent that sets `SEM_NOGPFAULTERRORBOX`, spawn the child with `CREATE_DEFAULT_ERROR_MODE` (`0x04000000`) or clear `SEM_NOGPFAULTERRORBOX` via `SetErrorMode` (and use `WerSetFlags(WER_FAULT_REPORTING_NO_UI)` if you only need to hide crash dialogs without suppressing WER/dumps).
+   - Attach an out-of-process debugger or Sysinternals ProcDump (`procdump64.exe -accepteula -e -ma -w <target.exe> <dump-dir>`) to capture `int 0x29` and inspect `ExceptionInformation[0]` (`0x7` = `FAST_FAIL_FATAL_APP_EXIT`, `0x2` = `/GS` stack cookie, `0x3` = `CORRUPT_LIST_ENTRY`, `0xA` = CFG).
+
+```powershell
+# Non-admin: launch target with stderr captured and full Rust backtrace, clearing SEM_NOGPFAULTERRORBOX in-process
+$dumpLog = Join-Path $env:TEMP 'fastfail-stderr.log'
+$env:RUST_BACKTRACE = 'full'
+# Example with stderr redirected so GUI-subsystem panics are not dropped:
+# & '<TARGET_EXE>' <ARGS> 2> $dumpLog
+```
+
+3. **Optional (Admin): enable WER `LocalDumps` for a specific crashing binary** (replace `<TARGET_EXE_NAME>`, e.g. `myapp.exe`):
+
+```powershell
+$exeName = '<TARGET_EXE_NAME>'
+if ($exeName -eq '<TARGET_EXE_NAME>') { throw 'Replace <TARGET_EXE_NAME> with the actual binary filename (e.g. myapp.exe).' }
+$dumpDir = Join-Path $env:LOCALAPPDATA 'CrashDumps'
+if (-not (Test-Path -LiteralPath $dumpDir)) { New-Item -ItemType Directory -Path $dumpDir -Force | Out-Null }
+$regPath = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exeName"
+New-Item -Path $regPath -Force | Out-Null
+New-ItemProperty -Path $regPath -Name 'DumpFolder' -Value $dumpDir -PropertyType ExpandString -Force | Out-Null
+New-ItemProperty -Path $regPath -Name 'DumpType' -Value 2 -PropertyType DWord -Force | Out-Null
+New-ItemProperty -Path $regPath -Name 'DumpCount' -Value 5 -PropertyType DWord -Force | Out-Null
+```
+
+## Verify
+
+1. **Confirm `Detect (Read-Only)` clears unguarded FFI sites** (`UnguardedRustFfiCount -eq 0`) and confirm `SemNoGpFaultInherited -eq $false` in the target launch environment (or confirm `CREATE_DEFAULT_ERROR_MODE` is passed by the test harness).
+2. **Confirm `stderr` capture works for the crashing binary** (`RUST_BACKTRACE=full` writes panic lines to the redirected log) or, if step 3 was applied, confirm the `LocalDumps` key exists:
+
+```powershell
+$exeName = '<TARGET_EXE_NAME>'
+if ($exeName -ne '<TARGET_EXE_NAME>') {
+    Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exeName" -ErrorAction SilentlyContinue |
+        Select-Object DumpFolder, DumpType, DumpCount
+}
+```
+
+- **PASS**: `UnguardedRustFfiCount -eq 0`, test launch environment does not silently suppress WER via `SEM_NOGPFAULTERRORBOX`, and (when `LocalDumps` is configured) `DumpFolder`, `DumpType -eq 2`, and `DumpCount -ge 1` are present.
+
+## Rollback
+
+```powershell
+# Remove LocalDumps key if step 3 was applied
+$exeName = '<TARGET_EXE_NAME>'
+if ($exeName -ne '<TARGET_EXE_NAME>') {
+    $regPath = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exeName"
+    if (Test-Path -LiteralPath $regPath) { Remove-Item -LiteralPath $regPath -Recurse -Force }
+}
+Remove-Item Env:RUST_BACKTRACE -ErrorAction SilentlyContinue
+```
+
+- Revert source-code changes (`catch_unwind` wrappers) via `git checkout -- <file>`.
+
+## Edge Cases
+
+- Do **not** switch a Win32 OS callback (`WndProc`, `CallNextHookEx`, COM vtable) to `extern "system-unwind"` hoping to unwind through `user32.dll`/`ntdll.dll`: unwinding Rust panics across foreign Win32 frames is undefined behavior. Catch the panic at the callback boundary with `catch_unwind`, record it, and return a safe status code or trigger a controlled shutdown.
+- `core::intrinsics::abort()` emits `ud2` (`0xC000001D` `STATUS_ILLEGAL_INSTRUCTION`), whereas `std::process::abort()`, `panic_cannot_unwind`, double-panic-in-`Drop`, and Rust OOM (`handle_alloc_error`) call `abort_internal()` -> `__fastfail(7)` -> `0xC0000409`.
+- Even when WER `LocalDumps` is configured, it will **not** produce a dump if the parent process passed `SEM_NOGPFAULTERRORBOX` (`0x2`) down to the child. Out-of-process `procdump64 -e -ma` still captures `int 0x29` regardless of `ErrorMode`.
