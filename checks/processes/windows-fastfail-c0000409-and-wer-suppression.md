@@ -178,6 +178,20 @@ if ($exeName -eq '<TARGET_EXE_NAME>') { throw 'Replace <TARGET_EXE_NAME> with th
 $dumpDir = Join-Path $env:LOCALAPPDATA 'CrashDumps'
 if (-not (Test-Path -LiteralPath $dumpDir)) { New-Item -ItemType Directory -Path $dumpDir -Force | Out-Null }
 $regPath = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exeName"
+$regNative = "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exeName"
+$bakDir = Join-Path $env:LOCALAPPDATA 'windowbrain\backups'
+if (-not (Test-Path -LiteralPath $bakDir)) { New-Item -ItemType Directory -Path $bakDir -Force | Out-Null }
+$safeName = ($exeName -replace '[^A-Za-z0-9._-]', '_')
+$bakReg = Join-Path $bakDir ("localdumps-$safeName.reg")
+$bakMarker = Join-Path $bakDir ("localdumps-$safeName.created")
+if (-not (Test-Path -LiteralPath $bakReg) -and -not (Test-Path -LiteralPath $bakMarker)) {
+    if (Test-Path -LiteralPath $regPath) {
+        & reg.exe export $regNative $bakReg /y | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Failed to back up existing LocalDumps key: $regNative" }
+    } else {
+        [IO.File]::WriteAllText($bakMarker, 'created-by-windowbrain', [Text.UTF8Encoding]::new($false))
+    }
+}
 New-Item -Path $regPath -Force | Out-Null
 New-ItemProperty -Path $regPath -Name 'DumpFolder' -Value $dumpDir -PropertyType ExpandString -Force | Out-Null
 New-ItemProperty -Path $regPath -Name 'DumpType' -Value 2 -PropertyType DWord -Force | Out-Null
@@ -202,11 +216,25 @@ if ($exeName -ne '<TARGET_EXE_NAME>') {
 ## Rollback
 
 ```powershell
-# Remove LocalDumps key if step 3 was applied
+# Restore prior LocalDumps key (or delete it only if step 3 created it)
 $exeName = '<TARGET_EXE_NAME>'
 if ($exeName -ne '<TARGET_EXE_NAME>') {
     $regPath = "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\$exeName"
-    if (Test-Path -LiteralPath $regPath) { Remove-Item -LiteralPath $regPath -Recurse -Force }
+    $bakDir = Join-Path $env:LOCALAPPDATA 'windowbrain\backups'
+    $safeName = ($exeName -replace '[^A-Za-z0-9._-]', '_')
+    $bakReg = Join-Path $bakDir ("localdumps-$safeName.reg")
+    $bakMarker = Join-Path $bakDir ("localdumps-$safeName.created")
+    if (Test-Path -LiteralPath $bakReg) {
+        if (Test-Path -LiteralPath $regPath) { Remove-Item -LiteralPath $regPath -Recurse -Force }
+        & reg.exe import $bakReg | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Failed to restore LocalDumps backup: $bakReg" }
+        Remove-Item -LiteralPath $bakReg -Force
+    } elseif (Test-Path -LiteralPath $bakMarker) {
+        if (Test-Path -LiteralPath $regPath) { Remove-Item -LiteralPath $regPath -Recurse -Force }
+        Remove-Item -LiteralPath $bakMarker -Force
+    } else {
+        Write-Warning "No windowbrain backup or creation marker found for $exeName; leaving $regPath untouched."
+    }
 }
 Remove-Item Env:RUST_BACKTRACE -ErrorAction SilentlyContinue
 ```

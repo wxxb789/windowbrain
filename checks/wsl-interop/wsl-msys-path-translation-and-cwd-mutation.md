@@ -116,15 +116,22 @@ $status = if ((-not $wslPathOk) -or $unsafeWslScripts.Count -gt 0) { 'FAIL' } el
 # Safe Git Bash -> WSL bridge: fail closed, translate dynamically, and isolate CWD with --cd /tmp and git -C
 # Disable MSYS2 argument conversion per-command so --cd /tmp is not rewritten to Windows %TEMP%
 # Set WSL_DISTRO from `wsl.exe --list --quiet` (or use DefaultDistro discovered in Detect)
+set -euo pipefail
+SRC_REPO="${SRC_REPO:-$(git rev-parse --show-toplevel)}"
+COMMON_GIT_DIR="$(git -C "$SRC_REPO" rev-parse --path-format=absolute --git-common-dir)"
+test -n "$SRC_REPO" && test -n "$COMMON_GIT_DIR"
 WSL_DISTRO="${WSL_DISTRO:-$(wsl.exe --list --quiet 2>/dev/null | tr -d '\0\r' | awk 'NF{print $1; exit}')}"
 test -n "$WSL_DISTRO"
-win_src="$(cygpath -w "$SRC_REPO")"
-MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' wsl.exe -d "$WSL_DISTRO" --cd /tmp -e bash -s -- "$win_src" <<'EOF'
+win_git_dir="$(cygpath -w "$COMMON_GIT_DIR")"
+head_sha="$(git -C "$SRC_REPO" rev-parse HEAD)"
+MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' wsl.exe -d "$WSL_DISTRO" --cd /tmp -e bash -s -- "$win_git_dir" "$head_sha" <<'EOF'
 set -euo pipefail
-src_wsl="$(wslpath -u "$1")"
+git_dir_wsl="$(wslpath -u "$1")"
+head_sha="$2"
 scratch="$(mktemp -d /tmp/wsl-work.XXXXXX)"
 trap 'rm -rf "$scratch"' EXIT
-git clone -- "$src_wsl" "$scratch/repo"
+git clone -- "$git_dir_wsl" "$scratch/repo"
+git -C "$scratch/repo" checkout --detach "$head_sha"
 git -C "$scratch/repo" status --short
 EOF
 ```
@@ -164,5 +171,6 @@ No persistent host or WSL configuration is modified; revert any updated shell sc
 - **Use `wsl.exe -e bash -s -- "$win_path"`, not `wsl.exe -- bash -s -- "$win_path"`**: without `-e` (`--exec`), `wsl.exe` passes the command line through the distro's default shell before launching `bash`, which strips unescaped backslashes (`C:\Users\...` -> `C:Users...`) and breaks `wslpath -u "$1"`.
 - **Scope `MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'` per `wsl.exe` call from Git Bash / MSYS2**: otherwise MSYS2 auto-converts `--cd /tmp` into the host's Windows `%TEMP%` path before `wsl.exe` starts, breaking Linux `/tmp` CWD isolation (do not set `MSYS_NO_PATHCONV=1` globally; see `runtime-crlf-jq-and-msys-pathconv`).
 - **Do not pass `--cd /c/...` to `wsl.exe`**: `wsl.exe --cd` interprets Linux paths starting with `/` inside the distro (or Windows paths like `C:\...` on the host); passing an MSYS `/c/...` path to `--cd` fails immediately.
+- **Linked Windows worktrees inside WSL**: a Windows-created linked worktree writes a `.git` pointer file containing a Win32 path (`gitdir: C:/.../.git/worktrees/<name>`), which Linux `git clone` cannot follow directly. Resolve `--git-common-dir` and `HEAD` on the Windows side, clone that common Git dir, and check out the exact commit (`checkout --detach "$head_sha"`) as shown in `Fix`.
 - **Avoid invoking `wslpath -u` on a path that starts with `-` or contains backslashes inside unquoted double-quoted shell strings**: pass the Windows path via positional parameter (`bash -s -- "$win_path"`) rather than interpolating into `bash -lc "..."` (see `wsl-nested-quoting-and-mnt-io`).
-- **Keep heavy Linux builds off `/mnt/<drive>`**: cloning from `"$src_wsl"` into `mktemp -d /tmp/...` (ext4) solves both path-isolation safety and 9P `/mnt/<drive>` I/O latency in one step.
+- **Keep heavy Linux builds off `/mnt/<drive>`**: cloning from `"$git_dir_wsl"` into `mktemp -d /tmp/...` (ext4) solves both path-isolation safety and 9P `/mnt/<drive>` I/O latency in one step.
