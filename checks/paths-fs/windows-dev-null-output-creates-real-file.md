@@ -76,12 +76,13 @@ $status = if ($devNullArtifacts.Count -gt 0 -or $offendingCalls.Count -gt 0) { '
 
 ## Fix
 
-1. **Remove any accidental `dev/null` artifact** (and remove the empty `dev` directory only if it contains nothing else; if already tracked by Git, unstage/remove it via `git rm`):
+1. **Remove any accidental `dev/null` artifact** (back up any untracked match under `$env:LOCALAPPDATA\windowbrain\backups\dev-null` before removing so `Rollback` can restore it; remove the empty `dev` directory only if nothing else remains; if tracked by Git, remove via `git rm`):
 
 ```powershell
 $repoRoot = (& git rev-parse --show-toplevel 2>$null)
 if ($LASTEXITCODE -ne 0 -or -not $repoRoot) { throw 'Run inside the target Git repository.' }
 $repoRootFull = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\', '/')
+$bakRoot = Join-Path $env:LOCALAPPDATA 'windowbrain\backups\dev-null'
 
 $artifacts = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
     Where-Object {
@@ -93,10 +94,14 @@ $artifacts = @(Get-ChildItem -LiteralPath $repoRoot -Recurse -File -Force -Error
 foreach ($file in $artifacts) {
     $fullPath = [IO.Path]::GetFullPath($file.FullName)
     $rel = $fullPath.Substring($repoRootFull.Length + 1).Replace('\', '/')
-    & git -C $repoRoot ls-files --error-unmatch -- $rel 2>$null | Out-Null
-    if ($LASTEXITCODE -eq 0) {
+    $trackedHit = @(& git -c core.quotepath=false -C $repoRoot ls-files -- $rel)
+    if ($trackedHit.Count -gt 0) {
         & git -C $repoRoot rm -- $rel
     } else {
+        $bakDest = Join-Path $bakRoot ($rel.Replace('/', '\'))
+        $bakParent = Split-Path -Parent $bakDest
+        if (-not (Test-Path -LiteralPath $bakParent)) { New-Item -ItemType Directory -Path $bakParent -Force | Out-Null }
+        Copy-Item -LiteralPath $file.FullName -Destination $bakDest -Force
         Remove-Item -LiteralPath $file.FullName -Force
     }
     $parent = $file.Directory.FullName
@@ -107,7 +112,7 @@ foreach ($file in $artifacts) {
 ```
 
 2. **Replace `-o /dev/null` compile-checks with portable, cross-platform commands** that never emit a working-tree binary:
-   - **Go**: use `go build ./...` without `-o` (Go discards package build output when building multiple packages or use `go vet ./...` / `go test -run '^$' ./...` to compile packages and tests without running them). If a single `main` package must discard output, write to a temp file (`$out = Join-Path ([IO.Path]::GetTempPath()) 'go-check.exe'; go build -o $out .`) and delete it in `finally`, rather than `-o NUL` (some linkers fail on `NUL` seek/truncate calls).
+   - **Go**: use `go vet ./...` or `go test -run '^$' ./...` to compile packages and tests without writing a binary to the working tree (avoid bare `go build ./...` because `go build` still writes `<pkg>.exe` into the working tree whenever `./...` resolves to a single `main` package). When a full link check of a `main` package is required, pass a temporary output path (`$out = Join-Path ([IO.Path]::GetTempPath()) 'go-check.exe'; try { go build -o $out . } finally { Remove-Item -LiteralPath $out -ErrorAction SilentlyContinue }`) rather than `-o NUL` (some linkers fail on `NUL` seek/truncate calls).
    - **Rust**: use `cargo check` instead of `rustc -o /dev/null`.
    - **C / C++ (`clang`, `gcc`)**: use `-fsyntax-only` for syntax/type checks, or `-o NUL` on native Windows (or a temp file under `$env:TEMP` deleted in `finally` if the linker requires seekable output).
    - **Python / PowerShell cross-platform null device**: use `os.devnull` in Python (`'nul'` on Windows, `'/dev/null'` on POSIX) and `$null` (or `NUL` for native CLI paths) in PowerShell.
@@ -121,8 +126,27 @@ Re-run `Detect (Read-Only)` and confirm:
 
 ## Rollback
 
-- If a tracked `dev/null` file was removed by mistake (rare), restore it with `git checkout HEAD -- <relpath>`.
-- Revert script edits with `git checkout -- <script-path>`.
+```powershell
+# 1. Restore a tracked file removed via git rm:
+# git checkout HEAD -- '<relpath>'
+
+# 2. Restore an untracked file backed up by Fix step 1:
+$repoRoot = (& git rev-parse --show-toplevel 2>$null)
+$bakRoot = Join-Path $env:LOCALAPPDATA 'windowbrain\backups\dev-null'
+if ($LASTEXITCODE -eq 0 -and $repoRoot -and (Test-Path -LiteralPath $bakRoot)) {
+    $bakRootFull = [IO.Path]::GetFullPath($bakRoot).TrimEnd('\', '/')
+    Get-ChildItem -LiteralPath $bakRoot -Recurse -File -Force | ForEach-Object {
+        $rel = [IO.Path]::GetFullPath($_.FullName).Substring($bakRootFull.Length + 1)
+        $dest = Join-Path $repoRoot $rel
+        $destParent = Split-Path -Parent $dest
+        if (-not (Test-Path -LiteralPath $destParent)) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
+        Copy-Item -LiteralPath $_.FullName -Destination $dest -Force
+    }
+}
+
+# 3. Revert script edits:
+# git checkout -- '<script-path>'
+```
 
 ## Edge Cases
 
