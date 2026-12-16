@@ -159,9 +159,11 @@ if ($LASTEXITCODE -eq 0 -and $repoRoot) {
             $dest = Join-Path $repoRoot $rel
             $destParent = Split-Path -Parent $dest
             if (-not (Test-Path -LiteralPath $destParent)) { New-Item -ItemType Directory -Path $destParent -Force | Out-Null }
-            Move-Item -LiteralPath $_.FullName -Destination $dest -Force
+            Move-Item -LiteralPath $_.FullName -Destination $dest -Force -ErrorAction Stop
         }
-        Remove-Item -LiteralPath $bakRoot -Recurse -Force
+        if (@(Get-ChildItem -LiteralPath $bakRoot -Recurse -File -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $bakRoot -Recurse -Force
+        }
     }
 }
 

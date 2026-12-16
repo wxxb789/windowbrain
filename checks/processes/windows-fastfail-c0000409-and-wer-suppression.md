@@ -31,11 +31,11 @@ On Windows 8/10/11, exit code `0xC0000409` (`-1073740791`, `STATUS_STACK_BUFFER_
 #    whereas pwsh 7 preserves the inherited parent error mode. Querying the parent process via
 #    NtQueryInformationProcess(ProcessDefaultHardErrorMode = 12) detects inherited SEM_NOGPFAULTERRORBOX
 #    consistently across both PowerShell 5.1 and PowerShell 7.
-if (-not ('WinBrainKernel32ErrorMode' -as [type])) {
+if (-not ('WinBrainProcessErrorMode' -as [type])) {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-public static class WinBrainKernel32ErrorMode {
+public static class WinBrainProcessErrorMode {
     [DllImport("kernel32.dll")]
     public static extern uint GetErrorMode();
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -52,7 +52,7 @@ public static class WinBrainKernel32ErrorMode {
 }
 '@
 }
-$errorMode = [WinBrainKernel32ErrorMode]::GetErrorMode()
+$errorMode = [WinBrainProcessErrorMode]::GetErrorMode()
 $selfSemNoGpFault = [bool]($errorMode -band 0x2)
 
 $parentPid = $null
@@ -62,19 +62,19 @@ try {
     $selfProc = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=$PID" -ErrorAction SilentlyContinue
     if ($selfProc -and $selfProc.ParentProcessId) {
         $parentPid = [uint32]$selfProc.ParentProcessId
-        $hParent = [WinBrainKernel32ErrorMode]::OpenProcess(0x1000, $false, $parentPid) # PROCESS_QUERY_LIMITED_INFORMATION
+        $hParent = [WinBrainProcessErrorMode]::OpenProcess(0x1000, $false, $parentPid) # PROCESS_QUERY_LIMITED_INFORMATION
         if ($hParent -ne [IntPtr]::Zero) {
             try {
                 $ntMode = [uint32]0
                 $retLen = [uint32]0
-                $ntStatus = [WinBrainKernel32ErrorMode]::NtQueryInformationProcess($hParent, 12, [ref]$ntMode, 4, [ref]$retLen)
+                $ntStatus = [WinBrainProcessErrorMode]::NtQueryInformationProcess($hParent, 12, [ref]$ntMode, 4, [ref]$retLen)
                 if ($ntStatus -eq 0) {
                     # Kernel stores bit 0 (SEM_FAILCRITICALERRORS) inverted; XOR 1 aligns with Win32 GetErrorMode(), bit 0x2 is SEM_NOGPFAULTERRORBOX
                     $parentErrorMode = $ntMode -bxor 0x1
                     $parentSemNoGpFault = [bool]($ntMode -band 0x2)
                 }
             } finally {
-                [void][WinBrainKernel32ErrorMode]::CloseHandle($hParent)
+                [void][WinBrainProcessErrorMode]::CloseHandle($hParent)
             }
         }
     }

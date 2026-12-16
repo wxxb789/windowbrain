@@ -54,7 +54,7 @@ $wslPathOk = ($LASTEXITCODE -eq 0) -and [bool]$cwdWsl -and ($roundTripWin.TrimEn
 $wslConf = (& wsl.exe -d $defaultDistro -e sh -c 'test -r /etc/wsl.conf && cat /etc/wsl.conf || true' 2>$null | Out-String)
 $automountRoot = '/mnt/'
 if ($wslConf -match '(?ms)^\[automount\]\r?\n(.*?)(?=^\[|\z)' -and $Matches[1] -match '(?m)^\s*root\s*=\s*(\S+)') {
-    $automountRoot = $Matches[1].Trim()
+    $automountRoot = $Matches[1].Trim().Trim('"', "'")
 }
 
 # 3. Audit tracked shell scripts inside a Git repo for wsl.exe invocations passing raw MSYS /<drive>/ paths
