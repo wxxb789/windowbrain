@@ -23,7 +23,7 @@ Modern AI coding harnesses and terminal/workspace managers each implement their 
   - **Claude Code** (`%USERPROFILE%\.claude\settings.json`): `env` block keys (`DISABLE_TELEMETRY`, `DISABLE_ERROR_REPORTING`, `DISABLE_BUG_COMMAND`, `DISABLE_FEEDBACK_COMMAND`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`, `CLAUDE_CODE_ENABLE_TELEMETRY`, `CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY`, `DO_NOT_TRACK`).
   - **Codex** (`%USERPROFILE%\.codex\config.toml`): `[analytics] enabled = false` and `[feedback] enabled = false`.
   - **Oh My Pi (OMP)** (`%USERPROFILE%\.omp\agent\config.yml`): `telemetry.otlpExportEnabled: false`, plus `dev.autoqa: false` and `dev.autoqaConsent: denied` (prevents `report_issue` from uploading Auto QA JSON reports to `qa.omp.sh`).
-  - **OpenCode** (`%USERPROFILE%\.config\opencode\opencode.json` or `opencode.jsonc`): `"share": "disabled"` and `"update": "disable"` (OpenCode V2 schema; legacy V1 `"autoupdate": false` is obsolete).
+  - **OpenCode** (`$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME\opencode`, else `%USERPROFILE%\.config\opencode`; `opencode.json` overlaid by `opencode.jsonc`): `"share": "disabled"` and `"update": "disable"` (OpenCode V2 schema; legacy V1 `"autoupdate"` is deprecated and removed for pure-V2 cleanliness).
   - **DeepSeek Harness (`dsh`)** (`%USERPROFILE%\.dsh\cordis.patch.yml` + env): `DSH_TELEMETRY_DISABLED=1` and `DSH_TELEMETRY_MODE=DISABLED` hard-disable unredacted OTLP session-log export; explicitly disable `session-telemetry-otel` (`disabled: true`) and pin `session-log-deepseek` (`enabled: false`) in `cordis.patch.yml`.
   - **Herdr** (`%USERPROFILE%\.config\herdr\config.toml` or `%APPDATA%\herdr\config.toml`): `[update] version_check = false` and `manifest_check = false`.
   - **Orca**: respects `DO_NOT_TRACK=1`, `ORCA_TELEMETRY_DISABLED=1`, and `ORCA_DIAGNOSTICS_DISABLED=1` (takes precedence over profile `telemetry.optedIn` once restarted).
@@ -103,15 +103,29 @@ if (Test-Path -LiteralPath $ompConfig) {
     }
 }
 
-# 4. OpenCode (V2 schema: opencode.json / opencode.jsonc)
-$opencodeCandidates = @(
-    (Join-Path $env:USERPROFILE '.config\opencode\opencode.json'),
-    (Join-Path $env:USERPROFILE '.config\opencode\opencode.jsonc')
-) | Where-Object { Test-Path -LiteralPath $_ }
-foreach ($opencodeConfig in $opencodeCandidates) {
-    try {
-        $ocRaw = Get-Content -LiteralPath $opencodeConfig -Raw
-        if ($opencodeConfig -like '*.jsonc') {
+# 4. OpenCode (V2 schema: opencode.json overlaid by opencode.jsonc; both parsed as JSONC)
+$opencodeDir = if (-not [string]::IsNullOrWhiteSpace($env:OPENCODE_CONFIG_DIR)) {
+    $env:OPENCODE_CONFIG_DIR
+} elseif (-not [string]::IsNullOrWhiteSpace($env:XDG_CONFIG_HOME)) {
+    Join-Path $env:XDG_CONFIG_HOME 'opencode'
+} else {
+    Join-Path $env:USERPROFILE '.config\opencode'
+}
+$opencodeCandidates = @(@(
+    (Join-Path $opencodeDir 'opencode.json'),
+    (Join-Path $opencodeDir 'opencode.jsonc')
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+if ($opencodeCandidates.Count -gt 0) {
+    $ocEffShare = $null; $ocEffShareFile = $opencodeCandidates[-1]
+    $ocEffUpdate = $null; $ocEffUpdateFile = $opencodeCandidates[-1]
+    $ocParsedAny = $false
+    foreach ($opencodeConfig in $opencodeCandidates) {
+        try {
+            $ocRaw = Get-Content -LiteralPath $opencodeConfig -Raw
+            if ([string]::IsNullOrWhiteSpace($ocRaw)) {
+                $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $opencodeConfig; Key = '<parse-error>'; Actual = '<empty>'; Expected = 'valid JSON/JSONC object' })
+                continue
+            }
             $ocClean = [regex]::Replace(
                 $ocRaw,
                 '"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*[\s\S]*?\*/',
@@ -121,22 +135,40 @@ foreach ($opencodeConfig in $opencodeCandidates) {
                 $ocClean,
                 '"(?:\\.|[^"\\])*"|,\s*(?=[}\]])',
                 { param($m) if ($m.Value.StartsWith('"')) { $m.Value } else { '' } }
-            )
+            ).Trim()
+            if (-not $ocClean.StartsWith('{')) {
+                $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $opencodeConfig; Key = '<parse-error>'; Actual = 'non-object or empty JSON/JSONC'; Expected = 'valid JSON/JSONC object' })
+                continue
+            }
             $oc = $ocClean | ConvertFrom-Json
-        } else {
-            $oc = $ocRaw | ConvertFrom-Json
+            if ($null -eq $oc -or $oc.PSObject.TypeNames[0] -ne 'System.Management.Automation.PSCustomObject') {
+                $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $opencodeConfig; Key = '<parse-error>'; Actual = 'non-object JSON/JSONC'; Expected = 'valid JSON/JSONC object' })
+                continue
+            }
+            $ocParsedAny = $true
+            $shareProp = $oc.PSObject.Properties | Where-Object { $_.Name -ceq 'share' } | Select-Object -First 1
+            if ($null -ne $shareProp) {
+                $ocEffShare = $shareProp.Value; $ocEffShareFile = $opencodeConfig
+            }
+            $updateProp = $oc.PSObject.Properties | Where-Object { $_.Name -ceq 'update' } | Select-Object -First 1
+            if ($null -ne $updateProp) {
+                $ocEffUpdate = $updateProp.Value; $ocEffUpdateFile = $opencodeConfig
+            }
+            $legacyProp = $oc.PSObject.Properties | Where-Object { $_.Name -ceq 'autoupdate' } | Select-Object -First 1
+            if ($null -ne $legacyProp) {
+                $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $opencodeConfig; Key = 'autoupdate'; Actual = $legacyProp.Value; Expected = '<removed (use V2 update="disable")>' })
+            }
+        } catch {
+            $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $opencodeConfig; Key = '<parse-error>'; Actual = $_.Exception.Message; Expected = 'valid JSON/JSONC object' })
         }
-        if ([string]$oc.share -ne 'disabled') {
-            $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $opencodeConfig; Key = 'share'; Actual = $oc.share; Expected = 'disabled' })
+    }
+    if ($ocParsedAny) {
+        if ($ocEffShare -isnot [string] -or $ocEffShare -cne 'disabled') {
+            $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $ocEffShareFile; Key = 'share'; Actual = $ocEffShare; Expected = 'disabled' })
         }
-        if ([string]$oc.update -ne 'disable') {
-            $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $opencodeConfig; Key = 'update'; Actual = $oc.update; Expected = 'disable' })
+        if ($ocEffUpdate -isnot [string] -or $ocEffUpdate -cne 'disable') {
+            $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $ocEffUpdateFile; Key = 'update'; Actual = $ocEffUpdate; Expected = 'disable' })
         }
-        if ($oc.PSObject.Properties.Match('autoupdate').Count -gt 0) {
-            $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $opencodeConfig; Key = 'autoupdate'; Actual = $oc.autoupdate; Expected = '<removed (use V2 update="disable")>' })
-        }
-    } catch {
-        $configGaps.Add([PSCustomObject]@{ Tool = 'opencode'; File = $opencodeConfig; Key = '<parse-error>'; Actual = $_.Exception.Message; Expected = 'valid JSON/JSONC' })
     }
 }
 
@@ -195,7 +227,7 @@ foreach ($k in $telemetryOptOut.Keys) {
    - **Claude Code** (`%USERPROFILE%\.claude\settings.json`): set `env.DISABLE_TELEMETRY="1"`, `env.DISABLE_ERROR_REPORTING="1"`, `env.DISABLE_BUG_COMMAND="1"`, `env.DISABLE_FEEDBACK_COMMAND="1"`, `env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1"`, `env.CLAUDE_CODE_ENABLE_TELEMETRY="0"`, `env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY="1"`, `env.DO_NOT_TRACK="1"`.
    - **Codex** (`%USERPROFILE%\.codex\config.toml`): add `[analytics]\nenabled = false` and `[feedback]\nenabled = false`.
    - **OMP** (`%USERPROFILE%\.omp\agent\config.yml`): add `telemetry:\n  otlpExportEnabled: false` and `dev:\n  autoqa: false\n  autoqaConsent: denied`.
-   - **OpenCode** (`%USERPROFILE%\.config\opencode\opencode.json` or `opencode.jsonc`): set `"share": "disabled"` and `"update": "disable"`, and remove legacy V1 `"autoupdate"`.
+   - **OpenCode** (`$OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME\opencode`, else `%USERPROFILE%\.config\opencode`): ensure the merged `opencode.json` -> `opencode.jsonc` config sets `"share": "disabled"` and `"update": "disable"` (if both files exist, `opencode.jsonc` overrides `opencode.json`), and remove deprecated V1 `"autoupdate"` from every existing file.
    - **DeepSeek Harness (`dsh`)** (`%USERPROFILE%\.dsh\cordis.patch.yml`): disable `session-telemetry-otel` (`disabled: true`) and pin `session-log-deepseek` (`config: { enabled: false }`).
    - **Herdr** (`config.toml`): under `[update]`, set `version_check = false` and `manifest_check = false`.
    - **Orca**: restart Orca so it inherits `DO_NOT_TRACK=1` / `ORCA_TELEMETRY_DISABLED=1` / `ORCA_DIAGNOSTICS_DISABLED=1` (and optionally toggle telemetry off in Orca Settings).
@@ -208,7 +240,7 @@ Re-run `Detect (Read-Only)` in a fresh shell.
 
 ## Rollback
 
-Remove the User-scope environment variables from `HKCU:\Environment` and revert the per-tool config keys:
+Remove the User-scope environment variables from `HKCU:\Environment`:
 
 ```powershell
 $keys = @(
@@ -223,6 +255,8 @@ foreach ($k in $keys) {
     Remove-Item -Path "Env:$k" -ErrorAction SilentlyContinue
 }
 ```
+
+Then revert the per-tool config keys modified in Fix step 2 (via your dotfile manager/VCS or by removing/restoring the edited keys in each harness's config file, including restoring OpenCode's `share`/`update` or any removed legacy keys if desired).
 
 ## Edge Cases
 
